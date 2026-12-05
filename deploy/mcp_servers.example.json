@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "amap-maps": {
+      "url": "https://mcp.amap.com/mcp?key=YOUR_AMAP_API_KEY",
+      "transport": "streamable-http"
+    },
+    "trendradar": {
+      "url": "http://172.17.0.1:13333/mcp",
+      "transport": "streamable-http"
+    },
+    "12306": {
+      "url": "http://172.17.0.1:13334/sse",
+      "transport": "sse"
+    }
+  }
+}

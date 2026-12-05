@@ -1,0 +1,59 @@
+services:
+  homecortex-voiceprint:
+    image: ghcr.nju.edu.cn/xinnan-tech/xiaozhi-esp32-server:server_latest
+    container_name: homecortex-voiceprint
+    restart: always
+    entrypoint: ["uvicorn", "app:app", "--app-dir", "/opt/voiceprint", "--host", "0.0.0.0", "--port", "8005"]
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - VOICEPRINT_API_KEY=${VOICEPRINT_API_KEY}
+      - VOICEPRINT_MODEL_PATH=/models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+      - VOICEPRINT_DB_PATH=/data/voiceprints.db
+      - VOICEPRINT_THREADS=2
+    volumes:
+      - ../voiceprint/app.py:/opt/voiceprint/app.py:ro
+      - ./data/voiceprint:/data
+      # Place 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx in ./models/
+      - ./models:/models:ro
+
+  homecortex-brain:
+    image: ghcr.nju.edu.cn/xinnan-tech/xiaozhi-esp32-server:server_latest
+    container_name: homecortex-brain
+    restart: always
+    depends_on:
+      - homecortex-voiceprint
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8006:8006"
+    entrypoint: ["python3", "/app/server.py"]
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PYTHONUNBUFFERED=1
+      - DEFAULT_CITY=${DEFAULT_CITY:-北京市}
+      - DEFAULT_DEVICE_ID=${DEFAULT_DEVICE_ID:-02:00:00:00:00:01}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
+      - QWEN_REALTIME_MODEL=${QWEN_REALTIME_MODEL:-qwen3.8-omni-flash-realtime}
+      - QWEN_REALTIME_VOICE=${QWEN_REALTIME_VOICE:-Tina}
+      - REALTIME_TOKEN=${REALTIME_TOKEN}
+      - VOICEPRINT_URL=http://homecortex-voiceprint:8005/voiceprint/identify
+      - VOICEPRINT_API_KEY=${VOICEPRINT_API_KEY}
+      - VOICEPRINT_THRESHOLD=${VOICEPRINT_THRESHOLD:-0.42}
+      - WAKEUP_VP_THRESHOLD=${WAKEUP_VP_THRESHOLD:-0.40}
+      - PROACTIVE_COOLDOWN_SECS=${PROACTIVE_COOLDOWN_SECS:-10800}
+      - BEDTIME_HOUR=${BEDTIME_HOUR:-21}
+      - MYSQL_HOST=${MYSQL_HOST:-xiaozhi-esp32-server-db}
+      - MYSQL_PORT=${MYSQL_PORT:-3306}
+      - MYSQL_USER=${MYSQL_USER:-root}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-xiaozhi_esp32_server}
+      - DEFAULT_AGENT_ID=${DEFAULT_AGENT_ID:-}
+      - DEFAULT_CREATOR_ID=${DEFAULT_CREATOR_ID:-1}
+      - MUSIC_DIR=/music
+      - MUSIC_DL_BASE=${MUSIC_DL_BASE:-}
+      - MCP_SETTINGS_PATH=/config/mcp_servers.json
+    volumes:
+      - ../brain:/app:ro
+      - ./data/brain:/data
+      - ./music:/music
+      - ./mcp_servers.json:/config/mcp_servers.json:ro

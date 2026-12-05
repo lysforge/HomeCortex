@@ -1,0 +1,38 @@
+# Secrets & local configs (NEVER commit!)
+.env
+.env.*
+!.env.example
+**/server.txt
+**/device_id.txt
+**/.mcp_server_settings.json
+**/mcp_servers.json
+!deploy/mcp_servers.example.json
+**/*.pem
+**/*.key
+
+# Runtime data, audio & personal memory
+data/
+**/data/
+*.db
+*.sqlite
+*.pcm
+*.wav
+*.opus
+*.mp3
+*.flac
+music/
+
+# Firmware blobs (proprietary vendor images must NOT be committed)
+*.img
+*.bin
+*.squashfs
+
+# Build & editor artifacts
+__pycache__/
+*.py[cod]
+.venv/
+target/
+Cargo.lock
+.DS_Store
+.idea/
+.vscode/
