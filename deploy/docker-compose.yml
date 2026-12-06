@@ -1,9 +1,10 @@
 services:
   homecortex-voiceprint:
-    image: ghcr.nju.edu.cn/xinnan-tech/xiaozhi-esp32-server:server_latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.voiceprint
     container_name: homecortex-voiceprint
     restart: always
-    entrypoint: ["uvicorn", "app:app", "--app-dir", "/opt/voiceprint", "--host", "0.0.0.0", "--port", "8005"]
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - VOICEPRINT_API_KEY=${VOICEPRINT_API_KEY}
@@ -17,7 +18,9 @@ services:
       - ./models:/models:ro
 
   homecortex-brain:
-    image: ghcr.nju.edu.cn/xinnan-tech/xiaozhi-esp32-server:server_latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.brain
     container_name: homecortex-brain
     restart: always
     depends_on:
@@ -27,7 +30,6 @@ services:
     ports:
       - "127.0.0.1:8006:8006"
       - "127.0.0.1:8007:8007"
-    entrypoint: ["python3", "/app/server.py"]
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - PYTHONUNBUFFERED=1
@@ -41,7 +43,7 @@ services:
       - HOMECORTEX_DB_PATH=/data/homecortex.db
       - HOMECORTEX_ADMIN_CRED_PATH=/data/admin_credentials.txt
       - HOMECORTEX_CONSOLE_DIR=/console
-      - HC_ADMIN_USER=${HC_ADMIN_USER:-admin}
+      - HC_ADMIN_USER=${HC_ADMIN_USER:-}
       - HC_ADMIN_PASS=${HC_ADMIN_PASS:-}
       - TV_HUB_BASE=${TV_HUB_BASE:-http://host.docker.internal:8008}
       - TV_HUB_SECRETS_FILE=/tv-hub-data/secrets.json

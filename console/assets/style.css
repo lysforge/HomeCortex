@@ -663,3 +663,54 @@ textarea { resize: vertical; line-height: 1.5; }
   .main { padding: 16px 14px 44px; }
   .field-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------- Security Captcha & Audit ---------- */
+.captcha-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.captcha-row input {
+  flex: 1;
+  text-transform: uppercase;
+  letter-spacing: 0.16em;
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+.captcha-box {
+  flex: 0 0 148px;
+  height: 46px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #121622;
+  cursor: pointer;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+.captcha-box:hover {
+  border-color: var(--border-hi);
+  transform: translateY(-1px);
+}
+.captcha-box svg {
+  display: block;
+  width: 148px;
+  height: 46px;
+}
+.sec-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+  font-size: 13px;
+}

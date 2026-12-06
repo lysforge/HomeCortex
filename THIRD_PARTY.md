@@ -15,7 +15,7 @@ HomeCortex 站在众多优秀开源社区项目的肩膀之上。我们严格尊
 | [open-xiaoai](https://github.com/idootop/open-xiaoai) | idootop | MIT | 小米智能音箱 Pro（OH2P）刷机解包、SSH Root 权限开启及底层音频/系统研究的开创性项目。 |
 | [xiaoai-doubao](https://github.com/rolazd/xiaoai-doubao) | rolazd | MIT | OH2P `1.62.2` 分步安全刷机脚本参考，以及面向儿童与家庭的端到端实时陪伴与跨天记忆理念启发。 |
 | [xiaoai-plus](https://github.com/kslr/xiaoai-plus) | kslr | MIT | 在小爱音箱上探索端到端实时语音对话交互的先行项目。 |
-| [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) | xinnan-tech | MIT | HomeCortex 复用其兼容的 MySQL 表结构、Web 控制台生态（人设、聊天记录、声纹展示）及服务端基础镜像，方便未来同时接入 ESP32-S3 语音终端。 |
+| [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) | xinnan-tech | MIT | 早期架构演进参考，HomeCortex 已切换为纯 SQLite WAL 独立大脑与自研统一管理台，并在 `brain/migrate_from_xiaozhi_mysql.py` 保留可选数据迁移脚本。 |
 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | Next-gen Kaldi (k2-fsa) | Apache-2.0 | `voiceprint/app.py` 使用其离线 ONNX 说话人嵌入推理引擎实现 ~36ms 级本地声纹识别。 |
 | [3D-Speaker (CAM++)](https://github.com/modelscope/3D-Speaker) | 阿里巴巴达摩院 (ModelScope) | Apache-2.0 | 提供开源高精度中英双语声纹模型 `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`。 |
 | [android-airplay-server](https://github.com/jqssun/android-airplay-server) | jqssun (基于 UxPlay) | **GNU GPL v3.0** | 作为 `we60c2` 独立后台无广告 AirPlay 2 屏幕镜像守护服务（可选独立安装，与 HomeCortex TV 进程解耦），提供 iOS/iPadOS/macOS 控制中心原生屏幕镜像与音频投屏能力。 |
@@ -33,7 +33,7 @@ HomeCortex 站在众多优秀开源社区项目的肩膀之上。我们严格尊
 
 - **Rust 端侧 (`devices/oh2p/`)**：`tokio` (MIT)、`tokio-tungstenite` (MIT)、`rustls` (Apache-2.0/ISC/MIT)、`ring` (ISC/OpenSSL)、`serde` / `serde_json` (MIT/Apache-2.0)、`futures-util` (MIT/Apache-2.0)、`cross-rs` (MIT/Apache-2.0)。
 - **Android TV 端侧 (`devices/we60c2/app/`)**：`ExoPlayer` (Apache-2.0)、`OkHttp` (Apache-2.0)、`NanoHTTPD` (BSD-3-Clause)、`Glide` (BSD/MIT/Apache-2.0)、`ZXing` (Apache-2.0)。
-- **Python 脑端 (`brain/` & `voiceprint/`)**：`websockets` (BSD-3-Clause)、`aiohttp` (Apache-2.0)、`FastAPI` / `Uvicorn` (MIT/BSD)、`httpx` (BSD)、`PyMySQL` (MIT)、`cnlunar` (MIT)、`NumPy` (BSD)、`FFmpeg` (LGPL/GPL，外部 CLI 调用)。
+- **Python 脑端 (`brain/` & `voiceprint/` & `tv-source-hub/`)**：`websockets` (BSD-3-Clause)、`aiohttp` (Apache-2.0)、`FastAPI` / `Uvicorn` (MIT/BSD)、`httpx` (BSD)、`cnlunar` (MIT)、`NumPy` (BSD)、`FFmpeg` (LGPL/GPL，外部 CLI 调用)。
 
 ## 免责声明
 

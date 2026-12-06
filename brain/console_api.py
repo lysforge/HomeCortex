@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -19,10 +20,19 @@ from greetings import REALTIME_MODEL
 from memory import family_memory
 from music import list_local_music, load_last_music_plan
 from runtime_state import speaker_registry
+from security import (
+    SECURITY_HEADERS,
+    CaptchaStore,
+    SecurityRateLimiter,
+    extract_client_ip,
+)
 from tvbox import tvbox_hub
 from voiceprint import VOICEPRINT_API_KEY, VOICEPRINT_BASE
 
 log = logging.getLogger("realtime.console")
+
+_CAPTCHA = CaptchaStore(ttl_sec=180, max_items=2000)
+_LIMITER = SecurityRateLimiter(max_keys=4000)
 
 CONSOLE_PORT = int(os.environ.get("TVBOX_WEB_PORT", os.environ.get("CONSOLE_PORT", "8007")))
 REALTIME_TOKEN = os.environ.get("REALTIME_TOKEN", "").strip()
@@ -67,25 +77,56 @@ def _mask_secret(val: str) -> str:
     return f"{s[:6]}••••••{s[-4:]}"
 
 
+def _client_ip(request: web.Request) -> str:
+    return extract_client_ip(request.remote or "unknown", request.headers)
+
+
+def _client_ua(request: web.Request) -> str:
+    return str(request.headers.get("User-Agent") or "").strip()[:200]
+
+
+def _is_https(request: web.Request) -> bool:
+    proto = str(request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.scheme == "https"
+
+
+def _set_session_cookie(resp: web.StreamResponse, request: web.Request, token: str) -> None:
+    resp.set_cookie(
+        "hc_session",
+        token,
+        httponly=True,
+        secure=_is_https(request),
+        samesite="Strict",
+        max_age=hc_db.SESSION_TTL_SEC,
+        path="/",
+    )
+
+
 def _extract_token(request: web.Request) -> str:
-    auth = request.headers.get("Authorization", "").strip()
-    if auth.lower().startswith("bearer "):
-        return auth[7:].strip()
+    # 严禁从 URL Query 读取 token，防止凭证泄漏到访问日志和浏览器历史
     cookie_tok = request.cookies.get("hc_session", "").strip()
     if cookie_tok:
         return cookie_tok
-    return request.query.get("token", "").strip()
+    auth = request.headers.get("Authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
 
 
-async def _require_auth(request: web.Request) -> Optional[dict[str, Any]]:
+async def _require_auth(request: web.Request, *, allow_service_token: bool = False) -> Optional[dict[str, Any]]:
     tok = _extract_token(request)
     if not tok:
         return None
-    if REALTIME_TOKEN and hmac.compare_digest(tok, REALTIME_TOKEN):
-        return {"username": "admin", "role": "service", "token": tok}
+    if allow_service_token and REALTIME_TOKEN and hmac.compare_digest(tok, REALTIME_TOKEN):
+        return {"username": "service", "role": "service", "token": tok, "insecure_username": False}
     sess = await asyncio.to_thread(hc_db.verify_session_token, tok)
     if sess:
-        return {"username": sess["username"], "role": "admin", "token": tok}
+        return {
+            "username": sess["username"],
+            "role": "admin",
+            "token": tok,
+            "insecure_username": bool(sess.get("insecure_username")),
+        }
     return None
 
 
@@ -93,39 +134,188 @@ def _unauth() -> web.Response:
     return web.json_response({"ok": False, "code": 401, "message": "未登录或登录已过期"}, status=401)
 
 
-# -------------------- Auth Routes --------------------
+@web.middleware
+async def _security_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+    path = request.path or "/"
+    ip = _client_ip(request)
+
+    # 全局 API 速率限制（防高频扫描/CC；每分钟最多 180 次）
+    if path.startswith(("/api/", "/tv/api/")):
+        allowed, retry = _LIMITER.allow_request("api_global", ip, limit=180, window_sec=60.0)
+        if not allowed:
+            resp = web.json_response(
+                {"ok": False, "code": 429, "message": f"请求过于频繁，请 {retry} 秒后再试", "retry_after": retry},
+                status=429,
+                headers={"Retry-After": str(retry)},
+            )
+            for k, v in SECURITY_HEADERS.items():
+                resp.headers.setdefault(k, v)
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+    try:
+        resp = await handler(request)
+    except web.HTTPException as exc:
+        resp = exc
+
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    if path.startswith(("/api/", "/tv/api/")):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
+# -------------------- Auth & Security Audit Routes --------------------
+
+
+async def _handle_captcha(request: web.Request) -> web.Response:
+    ip = _client_ip(request)
+    allowed, retry = _LIMITER.allow_request("captcha", ip, limit=24, window_sec=60.0)
+    if not allowed:
+        return web.json_response(
+            {"ok": False, "message": f"验证码获取过于频繁，请 {retry} 秒后再试", "retry_after": retry},
+            status=429,
+            headers={"Retry-After": str(retry)},
+        )
+    data = _CAPTCHA.issue(client_ip=ip)
+    return web.json_response({"ok": True, **data})
 
 
 async def _handle_login(request: web.Request) -> web.Response:
+    ip = _client_ip(request)
+    ua = _client_ua(request)
+
+    # 1. 检查 IP 是否处于失败封禁期
+    locked, lock_left = _LIMITER.check_login_locked(ip)
+    if locked:
+        await asyncio.to_thread(
+            hc_db.record_audit_log,
+            "login_blocked",
+            username="",
+            client_ip=ip,
+            user_agent=ua,
+            ok=False,
+            detail=f"IP 处于封禁期，剩余 {lock_left} 秒",
+        )
+        return web.json_response(
+            {"ok": False, "code": 429, "message": f"登录失败次数过多，请 {lock_left} 秒后再试", "retry_after": lock_left},
+            status=429,
+            headers={"Retry-After": str(lock_left)},
+        )
+
+    # 2. 登录接口滑动窗口限流（10 分钟最多 12 次尝试）
+    allowed, retry = _LIMITER.allow_request("login_attempt", ip, limit=12, window_sec=600.0)
+    if not allowed:
+        await asyncio.to_thread(
+            hc_db.record_audit_log,
+            "login_ratelimited",
+            username="",
+            client_ip=ip,
+            user_agent=ua,
+            ok=False,
+            detail=f"触发登录限流，等待 {retry} 秒",
+        )
+        return web.json_response(
+            {"ok": False, "code": 429, "message": f"尝试过于频繁，请 {retry} 秒后再试", "retry_after": retry},
+            status=429,
+            headers={"Retry-After": str(retry)},
+        )
+
     try:
         body = await request.json()
     except Exception:
         return web.json_response({"ok": False, "message": "请求体必须为 JSON"}, status=400)
+
     username = str(body.get("username") or "").strip()
     password = str(body.get("password") or "")
-    # 也支持直接用 REALTIME_TOKEN 作为管理员免密密钥登录（兼容运维应急）
-    if username == "token" and REALTIME_TOKEN and hmac.compare_digest(password.strip(), REALTIME_TOKEN):
-        resp = web.json_response({"ok": True, "username": "admin", "token": REALTIME_TOKEN})
-        resp.set_cookie("hc_session", REALTIME_TOKEN, httponly=True, samesite="Lax", max_age=14 * 86400, path="/")
-        return resp
+    captcha_id = str(body.get("captcha_id") or "").strip()
+    captcha_code = str(body.get("captcha_code") or "").strip()
 
-    res = await asyncio.to_thread(hc_db.authenticate_user, username, password)
+    # 3. 强制一次性图形验证码校验（防重放与自动化撞库）
+    cap_ok, cap_msg = _CAPTCHA.verify_and_consume(captcha_id, captcha_code)
+    if not cap_ok:
+        await asyncio.to_thread(
+            hc_db.record_audit_log,
+            "login_captcha_failed",
+            username=username,
+            client_ip=ip,
+            user_agent=ua,
+            ok=False,
+            detail=cap_msg,
+        )
+        return web.json_response({"ok": False, "message": cap_msg, "refresh_captcha": True}, status=400)
+
+    # 4. 校验独立管理员账号密码（移除旧 token 网页登录口）
+    res = await asyncio.to_thread(hc_db.authenticate_user, username, password, client_ip=ip, user_agent=ua)
     if not res:
-        return web.json_response({"ok": False, "message": "用户名或密码错误"}, status=401)
+        fails, lock_sec = _LIMITER.record_login_failure(ip)
+        await asyncio.to_thread(
+            hc_db.record_audit_log,
+            "login_failed",
+            username=username,
+            client_ip=ip,
+            user_agent=ua,
+            ok=False,
+            detail=f"密码或账号错误（第 {fails} 次失败" + (f"，触发封禁 {lock_sec}s）" if lock_sec else "）"),
+        )
+        # 随机微延迟防计时探测与慢速暴力猜解
+        await asyncio.sleep(0.25 + secrets.randbelow(200) / 1000.0)
+        if lock_sec > 0:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": 429,
+                    "message": f"连续失败 {fails} 次，当前 IP 已暂时锁定 {lock_sec // 60} 分钟",
+                    "retry_after": lock_sec,
+                    "refresh_captcha": True,
+                },
+                status=429,
+                headers={"Retry-After": str(lock_sec)},
+            )
+        remain = max(0, 5 - fails)
+        hint = f"（再错 {remain} 次将临时锁定 15 分钟）" if remain > 0 else ""
+        return web.json_response(
+            {"ok": False, "message": f"账号或密码错误{hint}", "refresh_captcha": True},
+            status=401,
+        )
+
+    _LIMITER.clear_login_failure(ip)
+    await asyncio.to_thread(
+        hc_db.record_audit_log,
+        "login_success",
+        username=res["username"],
+        client_ip=ip,
+        user_agent=ua,
+        ok=True,
+        detail="管理员登录成功",
+    )
     resp = web.json_response({
         "ok": True,
         "username": res["username"],
         "role": res["role"],
-        "token": res["token"],
+        "insecure_username": bool(res.get("insecure_username")),
     })
-    resp.set_cookie("hc_session", res["token"], httponly=True, samesite="Lax", max_age=14 * 86400, path="/")
+    _set_session_cookie(resp, request, res["token"])
     return resp
 
 
 async def _handle_logout(request: web.Request) -> web.Response:
+    ip = _client_ip(request)
+    ua = _client_ua(request)
     tok = _extract_token(request)
-    if tok and tok != REALTIME_TOKEN:
+    auth = await _require_auth(request)
+    if tok:
         await asyncio.to_thread(hc_db.revoke_session_token, tok)
+    if auth:
+        await asyncio.to_thread(
+            hc_db.record_audit_log,
+            "logout",
+            username=auth["username"],
+            client_ip=ip,
+            user_agent=ua,
+            ok=True,
+            detail="主动退出登录",
+        )
     resp = web.json_response({"ok": True})
     resp.del_cookie("hc_session", path="/")
     return resp
@@ -135,21 +325,102 @@ async def _handle_me(request: web.Request) -> web.Response:
     auth = await _require_auth(request)
     if not auth:
         return _unauth()
-    return web.json_response({"ok": True, "username": auth["username"], "role": auth["role"]})
+    return web.json_response({
+        "ok": True,
+        "username": auth["username"],
+        "role": auth["role"],
+        "insecure_username": bool(auth.get("insecure_username")),
+    })
 
 
-async def _handle_change_password(request: web.Request) -> web.Response:
+async def _handle_update_credentials(request: web.Request) -> web.Response:
     auth = await _require_auth(request)
     if not auth:
         return _unauth()
+    ip = _client_ip(request)
+    ua = _client_ua(request)
+
+    allowed, retry = _LIMITER.allow_request("cred_update", ip, limit=8, window_sec=600.0)
+    if not allowed:
+        return web.json_response(
+            {"ok": False, "message": f"安全操作过于频繁，请 {retry} 秒后再试"},
+            status=429,
+        )
+
     try:
         body = await request.json()
     except Exception:
         return web.json_response({"ok": False, "message": "请求体必须为 JSON"}, status=400)
+
     old_pw = str(body.get("old_password") or "")
+    new_user = str(body.get("new_username") or "").strip()
     new_pw = str(body.get("new_password") or "")
-    ok, msg = await asyncio.to_thread(hc_db.change_user_password, auth["username"], old_pw, new_pw)
-    return web.json_response({"ok": ok, "message": msg}, status=200 if ok else 400)
+
+    ok, msg, new_sess = await asyncio.to_thread(
+        hc_db.update_user_credentials,
+        auth["username"],
+        old_pw,
+        new_username=new_user,
+        new_password=new_pw,
+        client_ip=ip,
+        user_agent=ua,
+    )
+    await asyncio.to_thread(
+        hc_db.record_audit_log,
+        "credentials_update",
+        username=new_sess["username"] if new_sess else auth["username"],
+        client_ip=ip,
+        user_agent=ua,
+        ok=ok,
+        detail=(f"账号 {auth['username']} -> {new_sess['username']}" if (ok and new_sess) else msg),
+    )
+    if not ok or not new_sess:
+        return web.json_response({"ok": False, "message": msg}, status=400)
+
+    resp = web.json_response({
+        "ok": True,
+        "message": msg,
+        "username": new_sess["username"],
+        "insecure_username": False,
+    })
+    _set_session_cookie(resp, request, new_sess["token"])
+    return resp
+
+
+async def _handle_security_audit(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    sessions = await asyncio.to_thread(hc_db.list_active_sessions, auth["username"], auth["token"])
+    logs = await asyncio.to_thread(hc_db.list_audit_logs, 80)
+    locked_ips = _LIMITER.snapshot_locked_ips()
+    return web.json_response({
+        "ok": True,
+        "username": auth["username"],
+        "insecure_username": bool(auth.get("insecure_username")),
+        "sessions": sessions,
+        "audit_logs": logs,
+        "locked_ips": locked_ips,
+    })
+
+
+async def _handle_revoke_other_sessions(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    ip = _client_ip(request)
+    ua = _client_ua(request)
+    revoked = await asyncio.to_thread(hc_db.revoke_other_sessions, auth["username"], auth["token"])
+    await asyncio.to_thread(
+        hc_db.record_audit_log,
+        "revoke_other_sessions",
+        username=auth["username"],
+        client_ip=ip,
+        user_agent=ua,
+        ok=True,
+        detail=f"踢出其他活跃会话 {revoked} 个",
+    )
+    return web.json_response({"ok": True, "revoked": revoked, "message": f"已强制下线 {revoked} 个其他会话"})
 
 
 # -------------------- Overview & Brain & Memory --------------------
@@ -370,6 +641,15 @@ async def _handle_chats_clear(request: web.Request) -> web.Response:
     if not auth:
         return _unauth()
     deleted = await asyncio.to_thread(hc_db.clear_chat_history)
+    await asyncio.to_thread(
+        hc_db.record_audit_log,
+        "clear_chats",
+        username=auth["username"],
+        client_ip=_client_ip(request),
+        user_agent=_client_ua(request),
+        ok=True,
+        detail=f"清空历史对话 {deleted} 条",
+    )
     return web.json_response({"ok": True, "deleted": deleted, "message": f"已清空 {deleted} 条历史记录"})
 
 
@@ -404,7 +684,7 @@ async def _handle_music_list(request: web.Request) -> web.Response:
 
 
 async def _handle_tv_devices(request: web.Request) -> web.Response:
-    auth = await _require_auth(request)
+    auth = await _require_auth(request, allow_service_token=True)
     if not auth:
         return _unauth()
     return web.json_response({
@@ -415,7 +695,7 @@ async def _handle_tv_devices(request: web.Request) -> web.Response:
 
 
 async def _handle_tv_rpc(request: web.Request) -> web.Response:
-    auth = await _require_auth(request)
+    auth = await _require_auth(request, allow_service_token=True)
     if not auth:
         return _unauth()
     try:
@@ -516,13 +796,20 @@ async def _handle_spa_asset(request: web.Request) -> web.Response:
 async def start_console_server(host: str = "0.0.0.0", port: int = CONSOLE_PORT) -> web.AppRunner:
     # 启动前初始化 SQLite
     await asyncio.to_thread(hc_db.load_agent_context)
-    app = web.Application(client_max_size=10 * 1024 * 1024)
+    app = web.Application(
+        client_max_size=10 * 1024 * 1024,
+        middlewares=[_security_middleware],
+    )
 
-    # 认证
+    # 认证与安全审计
+    app.router.add_get("/api/auth/captcha", _handle_captcha)
     app.router.add_post("/api/auth/login", _handle_login)
     app.router.add_post("/api/auth/logout", _handle_logout)
     app.router.add_get("/api/auth/me", _handle_me)
-    app.router.add_post("/api/auth/password", _handle_change_password)
+    app.router.add_post("/api/auth/password", _handle_update_credentials)
+    app.router.add_post("/api/auth/credentials", _handle_update_credentials)
+    app.router.add_get("/api/security/audit", _handle_security_audit)
+    app.router.add_post("/api/security/sessions/revoke-others", _handle_revoke_other_sessions)
 
     # 中枢核心 API
     app.router.add_get("/api/overview", _handle_overview)

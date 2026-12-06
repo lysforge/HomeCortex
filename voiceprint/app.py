@@ -22,7 +22,7 @@ API_KEY = os.environ.get("VOICEPRINT_API_KEY", "").strip()
 NUM_THREADS = int(os.environ.get("VOICEPRINT_THREADS", "2"))
 MAX_SAMPLES_PER_TAG = 4
 
-app = FastAPI(title="XiaoZhi 3D-Speaker Voiceprint API (Multi-Sample ONNX)", version="2.0.0")
+app = FastAPI(title="HomeCortex Voiceprint API (Multi-Sample ONNX)", version="2.0.0")
 
 _db_lock = threading.Lock()
 _extractor_lock = threading.Lock()

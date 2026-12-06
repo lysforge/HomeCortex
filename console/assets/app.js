@@ -2,6 +2,8 @@
 
 const state = {
   user: null,
+  insecureUsername: false,
+  captchaId: "",
   page: "overview",
   overview: null,
   hubOverview: null,
@@ -15,11 +17,24 @@ const state = {
 
 const PAGE_META = {
   overview: ["全屋总览", "实时设备心跳、云端片源健康与语音大脑状态"],
-  sourcehub: ["云端片源池", "上游种子自动爬取、三级测活自愈、IPv4 直播优选与去广告"],
+  sourcehub: ["云端片源池", "上游种子自动爬取、四级测活自愈、4K/1080P 优选与去广告"],
   tv: ["客厅电视遥控", "聚合搜片起播、自由推流、物理遥控与私有片库"],
   brain: ["大脑与家庭记忆", "实时语音人格提示词、模型密钥与每位家人的独立成长记忆"],
-  voice: ["声纹与对话记录", "3D-Speaker 家庭成员声纹管理与语音对话回放"],
-  music: ["曲库与安全", "本地音频故事曲库浏览与控制台密码管理"],
+  voice: ["声纹与对话记录", "离线家庭成员声纹管理与语音对话回放"],
+  music: ["本地曲库", "本地音频故事曲库检索与连播状态"],
+  security: ["安全与审计", "修改管理员账号与强密码、在线会话管理与登录审计日志"],
+};
+
+const AUDIT_ACTION_LABELS = {
+  login_success: "登录成功",
+  login_failed: "密码错误",
+  login_captcha_failed: "验证码错误",
+  login_blocked: "封禁拦截",
+  login_ratelimited: "触发限流",
+  logout: "退出登录",
+  credentials_update: "修改账号/密码",
+  revoke_other_sessions: "下线其他设备",
+  clear_chats: "清空对话记录",
 };
 
 function esc(s) {
@@ -45,16 +60,8 @@ function toast(msg) {
   _toastTimer = setTimeout(() => { el.style.display = "none"; }, 3200);
 }
 
-function getToken() {
-  return localStorage.getItem("hc_token") || "";
-}
-
 async function api(url, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
-  const tok = getToken();
-  if (tok && !headers.Authorization) {
-    headers.Authorization = "Bearer " + tok;
-  }
   if (opts.body && typeof opts.body === "object" && !(opts.body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(opts.body);
@@ -64,6 +71,14 @@ async function api(url, opts = {}) {
     showLogin();
     throw new Error("未登录或登录已过期");
   }
+  if (resp.status === 429) {
+    let msg = "请求过于频繁，请稍后再试";
+    try {
+      const d = await resp.json();
+      if (d && d.message) msg = d.message;
+    } catch (_) {}
+    throw new Error(msg);
+  }
   const ct = resp.headers.get("Content-Type") || "";
   if (ct.includes("application/json")) {
     return await resp.json();
@@ -71,15 +86,44 @@ async function api(url, opts = {}) {
   return await resp.text();
 }
 
-function showLogin() {
-  document.getElementById("appShell").style.display = "none";
-  document.getElementById("loginView").style.display = "grid";
+async function loadCaptcha() {
+  const box = document.getElementById("captchaBox");
+  if (!box) return;
+  box.innerHTML = `<span class="muted xs">加载中...</span>`;
+  try {
+    const resp = await fetch("/api/auth/captcha", { credentials: "same-origin", cache: "no-store" });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      box.innerHTML = `<span class="muted xs">点击重试</span>`;
+      const errEl = document.getElementById("loginErr");
+      if (errEl && data.message) errEl.textContent = data.message;
+      return;
+    }
+    state.captchaId = data.captcha_id || "";
+    box.innerHTML = data.svg || "";
+  } catch (_) {
+    box.innerHTML = `<span class="muted xs">点击重试</span>`;
+  }
 }
 
-function showApp(username) {
+function showLogin() {
+  localStorage.removeItem("hc_token");
+  document.getElementById("appShell").style.display = "none";
+  document.getElementById("loginView").style.display = "grid";
+  const capInput = document.getElementById("loginCaptcha");
+  if (capInput) capInput.value = "";
+  loadCaptcha();
+}
+
+function showApp(username, insecureUsername = false) {
   state.user = username;
-  document.getElementById("userNameLabel").textContent = username;
-  document.getElementById("userAvatar").textContent = (username || "A").slice(0, 1).toUpperCase();
+  state.insecureUsername = Boolean(insecureUsername);
+  document.getElementById("userNameLabel").textContent = username || "-";
+  document.getElementById("userAvatar").textContent = (username || "H").slice(0, 1).toUpperCase();
+  const banner = document.getElementById("insecureUserBanner");
+  const badge = document.getElementById("navSecBadge");
+  if (banner) banner.style.display = state.insecureUsername ? "flex" : "none";
+  if (badge) badge.style.display = state.insecureUsername ? "inline-flex" : "none";
   document.getElementById("loginView").style.display = "none";
   document.getElementById("appShell").style.display = "grid";
 }
@@ -107,6 +151,7 @@ async function loadCurrentPage() {
     else if (state.page === "brain") await loadBrainAndMemory();
     else if (state.page === "voice") await loadVoicePage();
     else if (state.page === "music") await loadMusicPage();
+    else if (state.page === "security") await loadSecurityPage();
   } catch (err) {
     if (!String(err.message).includes("未登录")) toast("加载失败：" + err.message);
   }
@@ -141,7 +186,7 @@ async function loadOverview() {
     <div class="kpi">
       <div class="kpi-label">家庭成员声纹 / 记忆</div>
       <div class="kpi-val">${b.voiceprints_count ?? 0} / ${b.memory_members_count ?? 0}</div>
-      <div class="kpi-sub">3D-Speaker ONNX 实时识人</div>
+      <div class="kpi-sub">本地 ONNX 实时声纹识人</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">在线终端 / 本地曲库</div>
@@ -648,7 +693,7 @@ async function loadVoicePage() {
 }
 
 async function deleteVoiceprint(id, name) {
-  if (!confirm(`确认删除「${name}」的 3D-Speaker 声纹？`)) return;
+  if (!confirm(`确认删除「${name}」的家庭声纹？`)) return;
   const res = await api(`/api/voiceprints/${encodeURIComponent(id)}`, { method: "DELETE" });
   toast(res.message || "已删除");
   await loadVoicePage();
@@ -676,48 +721,179 @@ async function loadMusicPage() {
     : `<p class="muted sm">未找到匹配音频。</p>`;
 }
 
-async function changePassword() {
-  const old_password = document.getElementById("pwOld").value;
-  const new_password = document.getElementById("pwNew").value;
-  if (!old_password || !new_password) return toast("请填写当前密码和新密码");
-  const res = await api("/api/auth/password", { method: "POST", body: { old_password, new_password } });
-  toast(res.message || (res.ok ? "修改成功" : "修改失败"));
-  if (res.ok) {
-    document.getElementById("pwOld").value = "";
-    document.getElementById("pwNew").value = "";
+/* ==================== 7. 安全与审计 ==================== */
+async function loadSecurityPage() {
+  const res = await api("/api/security/audit");
+  if (!res || !res.ok) return;
+  showApp(res.username, res.insecure_username);
+  const pill = document.getElementById("secCurrentUserPill");
+  if (pill) {
+    pill.textContent = `当前账号：${res.username}`;
+    pill.className = res.insecure_username ? "pill down" : "pill accent";
+  }
+
+  const locked = res.locked_ips || [];
+  const lockBox = document.getElementById("secLockedBox");
+  if (lockBox) {
+    lockBox.innerHTML = locked.length
+      ? `<div class="sec-alert" style="margin-bottom:0"><div><strong>当前自动封禁中的 IP：</strong>${locked
+          .map((x) => `<code>${esc(x.ip)}</code>（失败 ${x.failures} 次，余 ${Math.ceil(x.retry_after_sec / 60)} 分钟）`)
+          .join(" · ")}</div></div>`
+      : `<div class="xs muted">当前无被封禁的异常来源 IP。</div>`;
+  }
+
+  const sessions = res.sessions || [];
+  const sList = document.getElementById("secSessionsList");
+  if (sList) {
+    sList.innerHTML = sessions.length
+      ? sessions
+          .map(
+            (s) => `
+          <div class="list-row">
+            <div>
+              <div style="font-weight:600">
+                ${esc(s.client_ip)}
+                ${s.current ? '<span class="pill ok" style="margin-left:6px">当前设备</span>' : ""}
+              </div>
+              <div class="muted xs">登录 ${fmtTime(s.created_at)} · 最近活跃 ${fmtTime(s.last_seen)}</div>
+              <div class="muted xs" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s.user_agent)}">${esc(s.user_agent || "未知浏览器")}</div>
+            </div>
+            <span class="pill mono">${esc(s.id)}…</span>
+          </div>`
+          )
+          .join("")
+      : `<p class="muted sm">暂无活跃会话。</p>`;
+  }
+
+  const logs = res.audit_logs || [];
+  const tbody = document.getElementById("secAuditTable");
+  if (tbody) {
+    tbody.innerHTML = logs.length
+      ? logs
+          .map((l) => {
+            const label = AUDIT_ACTION_LABELS[l.action] || l.action;
+            return `
+            <tr>
+              <td class="mono xs">${fmtTime(l.created_at)}</td>
+              <td><span class="pill ${l.ok ? "ok" : "down"}">${l.ok ? "通过" : "拦截/失败"}</span></td>
+              <td style="font-weight:600">${esc(label)}</td>
+              <td class="mono xs">${esc(l.username || "-")}</td>
+              <td class="mono xs">${esc(l.client_ip || "-")}</td>
+              <td class="xs">${esc(l.detail || "")}${l.user_agent ? ` <span class="muted">· ${esc(l.user_agent.slice(0, 60))}</span>` : ""}</td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="6" class="muted">暂无安全审计日志。</td></tr>`;
   }
 }
 
+async function updateCredentials() {
+  const errEl = document.getElementById("secFormErr");
+  if (errEl) errEl.textContent = "";
+  const new_username = (document.getElementById("secNewUser").value || "").trim();
+  const old_password = document.getElementById("pwOld").value || "";
+  const new_password = document.getElementById("pwNew").value || "";
+  const confirm_password = document.getElementById("pwConfirm").value || "";
+
+  if (!old_password) {
+    if (errEl) errEl.textContent = "请输入当前密码以验证身份";
+    return;
+  }
+  if (!new_username && !new_password) {
+    if (errEl) errEl.textContent = "请至少填写新账号名或新密码之一";
+    return;
+  }
+  if (new_password && new_password !== confirm_password) {
+    if (errEl) errEl.textContent = "两次输入的新密码不一致";
+    return;
+  }
+  if (new_password && (new_password.length < 10 || !/[A-Za-z]/.test(new_password) || !/\d/.test(new_password))) {
+    if (errEl) errEl.textContent = "新密码长度至少 10 位，且必须同时包含字母和数字";
+    return;
+  }
+
+  const res = await api("/api/auth/credentials", {
+    method: "POST",
+    body: { old_password, new_username, new_password },
+  });
+  if (!res || !res.ok) {
+    if (errEl) errEl.textContent = (res && res.message) || "修改失败";
+    return;
+  }
+  toast(res.message || "安全凭证已更新");
+  document.getElementById("secNewUser").value = "";
+  document.getElementById("pwOld").value = "";
+  document.getElementById("pwNew").value = "";
+  document.getElementById("pwConfirm").value = "";
+  showApp(res.username, false);
+  await loadSecurityPage();
+}
+
+async function revokeOtherSessions() {
+  if (!confirm("确认强制下线除当前浏览器之外的所有已登录设备？")) return;
+  const res = await api("/api/security/sessions/revoke-others", { method: "POST" });
+  toast((res && res.message) || "操作完成");
+  await loadSecurityPage();
+}
+
 /* ==================== 启动绑定 ==================== */
+document.getElementById("captchaBox").addEventListener("click", () => {
+  loadCaptcha();
+  document.getElementById("loginCaptcha").value = "";
+  document.getElementById("loginCaptcha").focus();
+});
+
 document.getElementById("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const errEl = document.getElementById("loginErr");
+  const btn = document.getElementById("loginBtn");
   errEl.textContent = "";
   const username = document.getElementById("loginUser").value.trim();
   const password = document.getElementById("loginPass").value;
+  const captcha_code = document.getElementById("loginCaptcha").value.trim();
+  if (!captcha_code) {
+    errEl.textContent = "请输入图形验证码";
+    return;
+  }
+  btn.disabled = true;
   try {
     const resp = await fetch("/api/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({
+        username,
+        password,
+        captcha_id: state.captchaId,
+        captcha_code,
+      }),
       credentials: "same-origin",
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
       errEl.textContent = data.message || "登录失败";
+      if (data.refresh_captcha || resp.status >= 400) {
+        document.getElementById("loginCaptcha").value = "";
+        await loadCaptcha();
+      }
       return;
     }
-    localStorage.setItem("hc_token", data.token);
-    showApp(data.username);
-    navigate(location.pathname.startsWith("/tv") ? "sourcehub" : "overview");
+    document.getElementById("loginPass").value = "";
+    document.getElementById("loginCaptcha").value = "";
+    showApp(data.username, data.insecure_username);
+    if (data.insecure_username) {
+      navigate("security");
+    } else {
+      navigate(location.pathname.startsWith("/tv") ? "sourcehub" : "overview");
+    }
   } catch (err) {
     errEl.textContent = "网络请求失败：" + err.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 
 document.getElementById("logoutBtn").addEventListener("click", async () => {
   try { await api("/api/auth/logout", { method: "POST" }); } catch (_) {}
-  localStorage.removeItem("hc_token");
   showLogin();
 });
 
@@ -740,10 +916,11 @@ document.getElementById("hubSubTabs").addEventListener("click", (e) => {
 });
 
 (async function boot() {
+  localStorage.removeItem("hc_token");
   try {
     const me = await api("/api/auth/me");
     if (me && me.ok) {
-      showApp(me.username);
+      showApp(me.username, me.insecure_username);
       navigate(location.pathname.startsWith("/tv") ? "sourcehub" : "overview");
       return;
     }

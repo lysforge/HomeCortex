@@ -3,6 +3,10 @@ map $http_upgrade $connection_upgrade {
     ""      close;
 }
 
+# Nginx-level anti-bruteforce rate limit zones for auth & captcha endpoints
+limit_req_zone $binary_remote_addr zone=hc_login_limit:10m rate=5r/m;
+limit_req_zone $binary_remote_addr zone=hc_captcha_limit:10m rate=20r/m;
+
 server {
     listen 443 ssl;
     http2 on;
@@ -11,8 +15,14 @@ server {
     ssl_certificate /etc/letsencrypt/live/your-domain.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/your-domain.example.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
 
-    # Secret-path WSS endpoint for HomeCortex voice terminals (OH2P, we60c2 TV, etc.)
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    # Secret-path WSS endpoint for HomeCortex terminals (OH2P, we60c2 TV, etc.)
     location = /realtime/v1/YOUR_REALTIME_TOKEN {
         proxy_pass http://127.0.0.1:8006/realtime/v1/YOUR_REALTIME_TOKEN;
         proxy_http_version 1.1;
@@ -25,6 +35,29 @@ server {
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
+    }
+
+    # Strict rate-limited authentication endpoints
+    location = /api/auth/login {
+        limit_req zone=hc_login_limit burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8007;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+
+    location = /api/auth/captcha {
+        limit_req zone=hc_captcha_limit burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8007;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
     }
 
     # HomeCortex TV Source Hub (MacCMS VOD Aggregator, Live M3U & Ad-Free M3U8 Proxy)

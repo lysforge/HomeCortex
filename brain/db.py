@@ -21,6 +21,14 @@ from typing import Any, Iterator, Optional
 
 import httpx
 
+from security import (
+    generate_random_admin_username,
+    generate_strong_password,
+    is_forbidden_username,
+    validate_password_strength,
+    validate_username,
+)
+
 log = logging.getLogger("realtime.db")
 
 DB_PATH = Path(os.environ.get("HOMECORTEX_DB_PATH", "/data/homecortex.db"))
@@ -48,12 +56,28 @@ CREATE TABLE IF NOT EXISTS hc_sessions (
     token TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
     username TEXT NOT NULL,
+    client_ip TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
+    last_seen REAL NOT NULL DEFAULT 0,
     expires_at REAL NOT NULL,
     FOREIGN KEY(user_id) REFERENCES hc_users(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_hc_sessions_exp ON hc_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS hc_audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    client_ip TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    ok INTEGER NOT NULL DEFAULT 1,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hc_audit_created ON hc_audit_logs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS hc_agent (
     id TEXT PRIMARY KEY,
@@ -174,6 +198,15 @@ def _ensure_bootstrap_rows(conn: sqlite3.Connection) -> None:
     now = time.time()
     cur = conn.cursor()
     try:
+        # 0. 向后兼容升级已有 hc_sessions 表结构
+        cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(hc_sessions)").fetchall()}
+        if "client_ip" not in cols:
+            cur.execute("ALTER TABLE hc_sessions ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''")
+        if "user_agent" not in cols:
+            cur.execute("ALTER TABLE hc_sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''")
+        if "last_seen" not in cols:
+            cur.execute("ALTER TABLE hc_sessions ADD COLUMN last_seen REAL NOT NULL DEFAULT 0")
+
         # 1. 确保默认 Agent 行存在
         row = cur.execute("SELECT id FROM hc_agent LIMIT 1").fetchone()
         if not row:
@@ -198,15 +231,30 @@ def _ensure_bootstrap_rows(conn: sqlite3.Connection) -> None:
                 ),
             )
 
-        # 2. 确保至少有一个管理员账号
+        # 2. 确保至少有一个管理员账号（严禁默认 admin，自动生成高随机度专属账号与强密码）
         urow = cur.execute("SELECT id FROM hc_users LIMIT 1").fetchone()
         if not urow:
-            admin_user = os.environ.get("HC_ADMIN_USER", "admin").strip() or "admin"
-            admin_pass = os.environ.get("HC_ADMIN_PASS", "").strip()
+            env_user = os.environ.get("HC_ADMIN_USER", "").strip()
+            env_pass = os.environ.get("HC_ADMIN_PASS", "").strip()
             generated = False
-            if not admin_pass:
-                admin_pass = secrets.token_urlsafe(12)
+            ok_u, _ = validate_username(env_user) if env_user else (False, "")
+            if ok_u:
+                admin_user = env_user
+            else:
+                if env_user:
+                    log.warning("HC_ADMIN_USER='%s' 不符合安全规范（禁止 admin/root 等默认名），将自动生成随机管理员账号", env_user)
+                admin_user = generate_random_admin_username()
                 generated = True
+
+            ok_p, _ = validate_password_strength(env_pass, admin_user) if env_pass else (False, "")
+            if ok_p:
+                admin_pass = env_pass
+            else:
+                if env_pass:
+                    log.warning("HC_ADMIN_PASS 强度不足，将自动生成 16 位高强度随机密码")
+                admin_pass = generate_strong_password(16)
+                generated = True
+
             salt = secrets.token_hex(16)
             pw_hash = _hash_password(admin_pass, salt)
             cur.execute(
@@ -224,7 +272,7 @@ def _ensure_bootstrap_rows(conn: sqlite3.Connection) -> None:
                         encoding="utf-8",
                     )
                     os.chmod(ADMIN_CRED_PATH, 0o600)
-                    log.warning("已生成初始控制台管理员密码并写入 %s（登录后请尽快修改）", ADMIN_CRED_PATH)
+                    log.warning("已生成初始控制台安全凭证并写入 %s（请及时查看并在后台修改）", ADMIN_CRED_PATH)
                 except Exception as exc:
                     log.warning("写入初始管理员凭证文件失败: %s", exc)
         conn.commit()
@@ -235,7 +283,17 @@ def _ensure_bootstrap_rows(conn: sqlite3.Connection) -> None:
 # -------------------- Admin Auth & Sessions --------------------
 
 
-def authenticate_user(username: str, password: str) -> Optional[dict[str, Any]]:
+_DUMMY_SALT = "0" * 32
+_DUMMY_HASH = _hash_password("dummy-timing-guard-password-000", _DUMMY_SALT)
+
+
+def authenticate_user(
+    username: str,
+    password: str,
+    *,
+    client_ip: str = "",
+    user_agent: str = "",
+) -> Optional[dict[str, Any]]:
     uname = (username or "").strip()
     if not uname or not password:
         return None
@@ -243,6 +301,9 @@ def authenticate_user(username: str, password: str) -> Optional[dict[str, Any]]:
         conn = _get_conn()
         row = conn.execute("SELECT * FROM hc_users WHERE username = ?", (uname,)).fetchone()
     if not row:
+        # 恒定时间虚拟计算，避免攻击者通过响应耗时枚举存在的用户名
+        _hash_password(password, _DUMMY_SALT)
+        hmac.compare_digest(_DUMMY_HASH, _DUMMY_HASH)
         return None
     expected = str(row["password_hash"])
     actual = _hash_password(password, str(row["salt"]))
@@ -254,10 +315,19 @@ def authenticate_user(username: str, password: str) -> Optional[dict[str, Any]]:
     with _tx() as cur:
         cur.execute("DELETE FROM hc_sessions WHERE expires_at <= ?", (now,))
         cur.execute(
-            "INSERT INTO hc_sessions(token, user_id, username, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-            (token, int(row["id"]), str(row["username"]), now, exp),
+            """
+            INSERT INTO hc_sessions(token, user_id, username, client_ip, user_agent, created_at, last_seen, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (token, int(row["id"]), str(row["username"]), (client_ip or "")[:64], (user_agent or "")[:200], now, now, exp),
         )
-    return {"token": token, "username": str(row["username"]), "role": str(row["role"]), "expires_at": exp}
+    return {
+        "token": token,
+        "username": str(row["username"]),
+        "role": str(row["role"]),
+        "expires_at": exp,
+        "insecure_username": is_forbidden_username(str(row["username"])),
+    }
 
 
 def verify_session_token(token: str) -> Optional[dict[str, Any]]:
@@ -268,12 +338,25 @@ def verify_session_token(token: str) -> Optional[dict[str, Any]]:
     with _LOCK:
         conn = _get_conn()
         row = conn.execute(
-            "SELECT token, user_id, username, expires_at FROM hc_sessions WHERE token = ? AND expires_at > ?",
+            "SELECT token, user_id, username, last_seen, expires_at FROM hc_sessions WHERE token = ? AND expires_at > ?",
             (tok, now),
         ).fetchone()
-    if not row:
-        return None
-    return {"user_id": int(row["user_id"]), "username": str(row["username"]), "expires_at": float(row["expires_at"])}
+        if not row:
+            return None
+        last_seen = float(row["last_seen"] or 0.0)
+        if now - last_seen > 60.0:
+            try:
+                conn.execute("UPDATE hc_sessions SET last_seen = ? WHERE token = ?", (now, tok))
+                conn.commit()
+            except Exception:
+                pass
+    uname = str(row["username"])
+    return {
+        "user_id": int(row["user_id"]),
+        "username": uname,
+        "expires_at": float(row["expires_at"]),
+        "insecure_username": is_forbidden_username(uname),
+    }
 
 
 def revoke_session_token(token: str) -> None:
@@ -283,25 +366,187 @@ def revoke_session_token(token: str) -> None:
         cur.execute("DELETE FROM hc_sessions WHERE token = ?", (token.strip(),))
 
 
-def change_user_password(username: str, old_password: str, new_password: str) -> tuple[bool, str]:
-    if len(new_password or "") < 6:
-        return False, "新密码长度至少 6 位"
+def update_user_credentials(
+    current_username: str,
+    old_password: str,
+    *,
+    new_username: str = "",
+    new_password: str = "",
+    client_ip: str = "",
+    user_agent: str = "",
+) -> tuple[bool, str, Optional[dict[str, Any]]]:
+    """同时支持修改管理员账号名与密码；修改成功后立即销毁全部历史 Session 并签发新 Session。"""
+    cur_uname = (current_username or "").strip()
+    target_uname = (new_username or "").strip() or cur_uname
+    want_pw_change = bool(new_password)
+    want_user_change = target_uname != cur_uname
+
+    if not want_pw_change and not want_user_change:
+        return False, "请填写需要修改的新账号名或新密码", None
+
+    # 校验目标账号名合法性（若当前仍在用 admin 等高危名且未修改，强制要求一并更换）
+    ok_u, msg_u = validate_username(target_uname)
+    if not ok_u:
+        if not want_user_change and is_forbidden_username(cur_uname):
+            return False, f"当前账号「{cur_uname}」为高危默认名，请一并设置新的专属管理员账号", None
+        return False, msg_u, None
+
+    if want_pw_change:
+        ok_p, msg_p = validate_password_strength(new_password, target_uname)
+        if not ok_p:
+            return False, msg_p, None
+
     with _LOCK:
         conn = _get_conn()
-        row = conn.execute("SELECT * FROM hc_users WHERE username = ?", (username.strip(),)).fetchone()
-    if not row:
-        return False, "用户不存在"
-    if not hmac.compare_digest(str(row["password_hash"]), _hash_password(old_password, str(row["salt"]))):
-        return False, "当前密码不正确"
-    new_salt = secrets.token_hex(16)
-    new_hash = _hash_password(new_password, new_salt)
+        row = conn.execute("SELECT * FROM hc_users WHERE username = ?", (cur_uname,)).fetchone()
+        if not row:
+            return False, "当前管理员账号不存在", None
+        if not hmac.compare_digest(str(row["password_hash"]), _hash_password(old_password or "", str(row["salt"]))):
+            return False, "当前密码不正确", None
+        if want_user_change:
+            clash = conn.execute(
+                "SELECT id FROM hc_users WHERE LOWER(username) = LOWER(?) AND id != ?",
+                (target_uname, int(row["id"])),
+            ).fetchone()
+            if clash:
+                return False, "目标账号名已被占用", None
+
     now = time.time()
+    new_salt = secrets.token_hex(16) if want_pw_change else str(row["salt"])
+    new_hash = _hash_password(new_password, new_salt) if want_pw_change else str(row["password_hash"])
+    new_token = secrets.token_urlsafe(32)
+    exp = now + SESSION_TTL_SEC
+
     with _tx() as cur:
         cur.execute(
-            "UPDATE hc_users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?",
-            (new_hash, new_salt, now, int(row["id"])),
+            "UPDATE hc_users SET username = ?, password_hash = ?, salt = ?, updated_at = ? WHERE id = ?",
+            (target_uname, new_hash, new_salt, now, int(row["id"])),
         )
-    return True, "密码修改成功"
+        # 强制销毁该用户此前全部历史会话，杜绝旧凭证继续访问
+        cur.execute("DELETE FROM hc_sessions WHERE user_id = ?", (int(row["id"]),))
+        cur.execute(
+            """
+            INSERT INTO hc_sessions(token, user_id, username, client_ip, user_agent, created_at, last_seen, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (new_token, int(row["id"]), target_uname, (client_ip or "")[:64], (user_agent or "")[:200], now, now, exp),
+        )
+
+    return True, "账号安全凭证已更新，所有其他旧登录会话已强制下线", {
+        "token": new_token,
+        "username": target_uname,
+        "role": str(row["role"]),
+        "expires_at": exp,
+    }
+
+
+def change_user_password(username: str, old_password: str, new_password: str) -> tuple[bool, str]:
+    ok, msg, _ = update_user_credentials(username, old_password, new_password=new_password)
+    return ok, msg
+
+
+def list_active_sessions(username: str, current_token: str = "") -> list[dict[str, Any]]:
+    now = time.time()
+    with _LOCK:
+        conn = _get_conn()
+        rows = conn.execute(
+            """
+            SELECT token, username, client_ip, user_agent, created_at, last_seen, expires_at
+            FROM hc_sessions
+            WHERE username = ? AND expires_at > ?
+            ORDER BY last_seen DESC, created_at DESC
+            """,
+            ((username or "").strip(), now),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        tok = str(r["token"])
+        out.append({
+            "id": tok[:10],
+            "username": str(r["username"]),
+            "client_ip": str(r["client_ip"] or "未知"),
+            "user_agent": str(r["user_agent"] or ""),
+            "created_at": float(r["created_at"] or 0),
+            "last_seen": float(r["last_seen"] or r["created_at"] or 0),
+            "expires_at": float(r["expires_at"] or 0),
+            "current": bool(current_token) and hmac.compare_digest(tok, current_token),
+        })
+    return out
+
+
+def revoke_other_sessions(username: str, keep_token: str) -> int:
+    with _tx() as cur:
+        cur.execute(
+            "DELETE FROM hc_sessions WHERE username = ? AND token != ?",
+            ((username or "").strip(), (keep_token or "").strip()),
+        )
+        return int(cur.rowcount or 0)
+
+
+def record_audit_log(
+    action: str,
+    *,
+    username: str = "",
+    client_ip: str = "",
+    user_agent: str = "",
+    ok: bool = True,
+    detail: str = "",
+) -> None:
+    now = time.time()
+    try:
+        with _tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO hc_audit_logs(action, username, client_ip, user_agent, ok, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (action or "")[:64],
+                    (username or "")[:64],
+                    (client_ip or "")[:64],
+                    (user_agent or "")[:200],
+                    1 if ok else 0,
+                    (detail or "")[:300],
+                    now,
+                ),
+            )
+            # 控制审计表体积，仅保留最近 2000 条
+            cur.execute(
+                """
+                DELETE FROM hc_audit_logs
+                WHERE id NOT IN (SELECT id FROM hc_audit_logs ORDER BY id DESC LIMIT 2000)
+                """
+            )
+    except Exception as exc:
+        log.debug("写入安全审计日志失败: %s", exc)
+
+
+def list_audit_logs(limit: int = 80) -> list[dict[str, Any]]:
+    lim = max(1, min(int(limit), 300))
+    with _LOCK:
+        conn = _get_conn()
+        rows = conn.execute(
+            """
+            SELECT id, action, username, client_ip, user_agent, ok, detail, created_at
+            FROM hc_audit_logs
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (lim,),
+        ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "action": str(r["action"]),
+            "username": str(r["username"]),
+            "client_ip": str(r["client_ip"]),
+            "user_agent": str(r["user_agent"]),
+            "ok": bool(r["ok"]),
+            "detail": str(r["detail"]),
+            "created_at": float(r["created_at"]),
+        }
+        for r in rows
+    ]
 
 
 def upsert_admin_user(username: str, password: str) -> None:

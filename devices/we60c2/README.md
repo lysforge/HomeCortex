@@ -1,23 +1,57 @@
-# HomeCortex TV — 泰捷 Webox `we60c2` 专属纯净系统
+# HomeCortex TV — Android TV 纯净影院系统（`we60c2`）
 
-基于原生 Android 7.1.2 驱动层（保留 Rockchip `OMX.rk.video_decoder.*` 4K 硬解、`ssv6x5x` Wi-Fi 与红外遥控）进行 Root 系统级无损接管，将老旧带广告的电视盒子改造成属于你自己的 **HomeCortex TV OS**：
+将老旧广告泛滥的 Android 电视盒子（已实测泰捷 Webox `we60c2` / Android 7.1.2，兼容任意 Android 5.0+ TV 盒子）改造成极简商业级大屏影院系统：保留原厂硬件 4K 视频解码（如 Rockchip `OMX.rk.video_decoder.*`）、Wi-Fi 与红外遥控，全面移除广告桌面。
 
-- **零广告专属大屏桌面（Launcher）**：开机直达「电视直播 / 电影·剧集·动画 / 手机投屏 / 精选应用 / 源与系统配置」，针对 `1280x720` 电视屏与方向键遥控器深度优化；
-- **电视直播（IPTV）**：支持标准 M3U / TXT 直播源订阅、多线路自动容错切换、中文频道别名模糊匹配（如「央视一套」→ `CCTV-1`）；
-- **电影 / 电视剧 / 动画片点播**：支持标准 CMS VOD JSON/XML 点播站、TVBox JSON 配置一键导入、Alist 网盘、Emby / Jellyfin、WebDAV 私有片库，全源并发聚合搜索与断点续播；
-- **零广告手机投屏**：内置纯原生 UPnP/DLNA MediaRenderer（`HomeCortex 客厅电视`），B站/爱优腾/夸克/百度网盘点 TV 投屏直接走 ExoPlayer 硬解播放，无广告且支持小爱音箱语音暂停/快进/调音量；同时支持按需唤起 iPhone AirPlay 屏幕镜像；
-- **手机/电脑 Web 控制台（`http://<盒子IP>:8765`）**：扫码即可配源、填云端大脑地址、推视频链接和网页遥控；
-- **小爱音箱（HomeCortex 云端大脑）直连**：常驻 Foreground Service 复用 `/realtime/v1/{REALTIME_TOKEN}` WSS 通道，无需修改 Nginx，一句话完成换台、搜片、选集、快进、调音量、打开投屏和待机。
+---
 
-## 快速构建与接管
+## v2.0.0 核心特性
+
+- **极简暗色暖金影院 UI**：顶栏单行导航，焦点移动时顶部 Hero 电影横幅自动联动预览；首页集成常看直播红点胶囊、带暖金进度条的「接着看」历史轨与分类海报墙。
+- **磁盘缓存秒开**：片单与海报图双层持久化缓存，进首页与切换频道即时展示，同时支持设置页一键清缓存。
+- **云端精准筛选与 6 列海报墙**：点播页提供顶栏子分类 Tab + 可折叠地区/年份筛选抽屉，对接 `tv-source-hub` 持久化片库毫秒级筛选。
+- **默认 4K / 1080P 最高画质锁**：ExoPlayer 显式锁定最高可用码率轨道（上限 `3840×2160` 硬件解码），底部 OSD 实时显示当前真实解码分辨率（如 `4K · 3840×2160`、`1080P · 1920×1080`）。
+- **遥控器菜单键「播放设置」浮层**：
+  - **画面比例**：一键切换 `原始比例` / `全屏拉伸（消黑边）` / `等比铺满（无变形）`，自动持久记忆，解决 4:3 老片与标清台两边黑条；
+  - **画质 / 片源线路**：手动切换当前影片或直播频道的任意备用源（点播无缝保留播放进度续播），同时具备断流与 10 秒卡顿自动容错切线。
+- **零广告原生投屏**：内置 UPnP/DLNA MediaRenderer，视频 App 点 TV 投屏直走 ExoPlayer 硬解，无贴片广告且受语音控制；支持按需唤起 AirPlay 屏幕镜像。
+- **双通道管理**：内置局域网 Web 配源页（`http://<盒子IP>:8765`），同时常驻 WSS 通道直连 HomeCortex 云端大脑，支持统一后台与语音一句话遥控。
+
+---
+
+## 快速安装与构建
+
+### 方式一：直接安装预编译 Release APK（推荐）
+
+从 [GitHub Releases](https://github.com/lysforge/HomeCortex/releases/latest) 下载 `HomeCortex-TV-v2.0.0.apk`，电脑端执行两行命令即可无损安装或覆盖升级（保留已有配置与观看进度）：
 
 ```bash
-# 1. 编译 APK
+adb connect <盒子IP>:5555
+adb install -r HomeCortex-TV-v2.0.0.apk
+```
+
+### 方式二：本地从源码编译并接管原厂桌面
+
+前置要求：JDK 17 + Android SDK（`compileSdk = 34`）。
+
+```bash
+# 1. 编译 Release APK（产物位于 app/app/build/outputs/apk/release/app-release.apk）
 ./scripts/build-apk.sh
 
-# 2. 备份原厂并无损接管 Webox（默认 192.168.0.102:5555）
-./scripts/takeover-we60c2.sh 192.168.0.102:5555
+# 2. 备份原厂配置并无损接管 Webox 桌面（传入你的盒子 IP:端口）
+./scripts/takeover-we60c2.sh <盒子IP>:5555
 
-# 如需随时恢复原厂泰捷系统：
-./scripts/restore-stock.sh 192.168.0.102:5555
+# 如需恢复原厂泰捷桌面：
+./scripts/restore-stock.sh <盒子IP>:5555
 ```
+
+---
+
+## 播放界面遥控器快捷键
+
+| 按键 | 直播 | 点播 |
+|---|---|---|
+| `确定` / `左键` | 打开分组与频道抽屉 | `确定` 暂停/继续；`左键` 快退 15 秒 |
+| `上` / `下` | 切换上下频道 | 打开选集列表 |
+| `右键` | 切换直播备用线路 | 快进 15 秒 |
+| `菜单键` (`☰`) | 打开「播放设置」（画面比例 / 切换清晰度线路） | 打开「播放设置」（画面比例 / 切换高清片源） |
+| `返回` | 关闭抽屉或退出 | 关闭抽屉或退出并保存断点 |

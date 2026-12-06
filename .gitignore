@@ -36,7 +36,10 @@ music/
 # Build & editor artifacts
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
 .venv/
+*.log
 target/
 Cargo.lock
 .DS_Store
