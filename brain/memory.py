@@ -10,6 +10,7 @@ from typing import Any, Optional
 import httpx
 
 from db import AgentContext, update_agent_summary
+from memory_store import long_term_memory
 
 log = logging.getLogger("realtime.memory")
 
@@ -262,6 +263,19 @@ class FamilyMemoryStore:
         if len(transcript) < 20:
             return
 
+        # Skip memory LLM call when session only contained short device commands or ambient noise
+        user_utts = [t.strip() for role, _, t in speaker_turns if role == "user" and t.strip()]
+        if not played_songs and user_utts and all(
+            len(u) <= 18 and any(k in u for k in (
+                "扫地", "拖地", "云鲸", "小鲸", "小云", "基站", "洗拖布", "烘干", "回去", "回家",
+                "电视", "音量", "暂停", "继续", "快进", "快退", "换台", "关机", "停止", "睡一觉", "拜拜", "再见",
+                "又", "好", "好的", "行", "嗯", "现在呢", "哎",
+            ))
+            for u in user_utts
+        ):
+            log.info("Skipping memory update for transient device-control/noise session (%d user turns)", len(user_utts))
+            return
+
         # Provide compact current JSON to DeepSeek for clean incremental update
         compact_members = {}
         for mname, mval in (data.get("members") or {}).items():
@@ -275,12 +289,12 @@ class FamilyMemoryStore:
             }
 
         prompt = (
-            "请根据下面的家庭语音对话，增量更新结构化家庭记忆 JSON，并生成一段 350 字以内纯文本总摘要。\n"
+            "请根据下面的家庭语音对话，增量更新结构化家庭记忆 JSON，并生成一段 280 字以内纯文本总摘要。\n"
             "要求：\n"
             "1. 严格只输出一个合法 JSON 对象，格式为：\n"
             '{"shared_notes":"...","members":{"成员名":{"role":"child|adult","likes":[...],"dislikes":[...],"learning":{"learned_words":[...],"review_next":[...],"notes":"..."},"recent_topics":[...],"recent_songs":[...]}},"summary_text":"..."}\n'
-            "2. 保留已有正确事实，只补充或更新本轮新出现的真实喜好、忌讳、英语单词学习进度、故事进度、待办或常听歌曲；忽略查天气/调音量/纯寒暄。\n"
-            "3. likes/dislikes 最多各保留 8 条，recent_topics 最多 4 条，learned_words 最多 20 个，review_next 最多 4 个。\n\n"
+            "2. 只保留长期稳定的家庭偏好、忌讳、英语单词学习进度、常用称呼和约定；**严禁**记录任何一次性设备控制流水账（例如“本轮播放了XX”“切到CCTV-1”“调音量”“让设备关机”“让云鲸扫地/回充/停止”“电视卡顿”等），**绝对不要**出现“本轮……”字样！\n"
+            "3. shared_notes 必须精炼控制在 260 字以内，句子完整不截断；likes/dislikes 最多各保留 8 条，recent_topics 最多 4 条，learned_words 最多 20 个，review_next 最多 4 个。\n\n"
             f"【当前记忆 JSON】\n{json.dumps({'shared_notes': data.get('shared_notes',''), 'members': compact_members}, ensure_ascii=False)}\n\n"
             f"【本轮对话】\n{transcript}\n"
         )
@@ -308,7 +322,11 @@ class FamilyMemoryStore:
                 parsed = json.loads(raw_json)
 
             if isinstance(parsed.get("shared_notes"), str) and parsed["shared_notes"].strip():
-                data["shared_notes"] = parsed["shared_notes"].strip()[:600]
+                notes = parsed["shared_notes"].strip()
+                if len(notes) > 420:
+                    cut = notes[:420].rfind("。")
+                    notes = notes[: cut + 1] if cut >= 120 else notes[:420]
+                data["shared_notes"] = notes
             new_members = parsed.get("members") or {}
             if isinstance(new_members, dict):
                 for mname, mobj in new_members.items():
@@ -324,6 +342,17 @@ class FamilyMemoryStore:
             if summary_text:
                 update_agent_summary(ctx.agent_id, summary_text)
             log.info("Structured family_memory updated (members=%d, summary=%d chars)", len(data.get("members") or {}), len(summary_text))
+
+            # Consolidate durable atomic facts into L1 SQLite long-term memory vault
+            default_mem = next(iter(involved)) if len(involved) == 1 else "family"
+            await long_term_memory.consolidate_session(
+                deepseek_api_key=ctx.deepseek_api_key,
+                deepseek_base_url=ctx.deepseek_base_url,
+                deepseek_model=ctx.deepseek_model,
+                dashscope_api_key=ctx.dashscope_api_key,
+                transcript=transcript,
+                default_member=default_mem,
+            )
         except Exception as e:
             log.warning("update_after_session failed: %s", e)
 

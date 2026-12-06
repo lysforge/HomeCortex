@@ -18,6 +18,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 import db as hc_db
 from greetings import REALTIME_MODEL
 from memory import family_memory
+from memory_store import long_term_memory
 from music import list_local_music, load_last_music_plan
 from narwal import NarwalError, narwal_hub
 from runtime_state import speaker_registry
@@ -481,6 +482,7 @@ async def _handle_overview(request: web.Request) -> web.Response:
             "deepseek_model": ctx.deepseek_model,
             "voiceprints_count": len(ctx.voiceprints),
             "memory_members_count": len(mem.get("members") or {}),
+            "long_term_memories_count": long_term_memory.count_active(),
             "music_count": len(music_files),
         },
         "speakers": merged_speakers,
@@ -567,6 +569,128 @@ async def _handle_memory_put(request: web.Request) -> web.Response:
         data["members"] = mem_obj["members"]
     family_memory.save()
     return web.json_response({"ok": True, "message": "家庭记忆已保存"})
+
+
+async def _handle_ltm_list(request: web.Request) -> web.Response:
+    auth = await _require_auth(request, allow_service_token=True)
+    if not auth:
+        return _unauth()
+    q = request.query.get("q", "").strip()
+    member = request.query.get("member", "").strip()
+    category = request.query.get("category", "").strip()
+    try:
+        limit = max(1, min(200, int(request.query.get("limit", "100"))))
+    except Exception:
+        limit = 100
+    if q:
+        ctx = await asyncio.to_thread(hc_db.load_agent_context)
+        items = await long_term_memory.search(
+            q,
+            api_key=ctx.dashscope_api_key,
+            member=member,
+            category=category,
+            top_k=min(limit, 30),
+            min_score=0.10,
+            touch_recall=False,
+        )
+    else:
+        items = await asyncio.to_thread(
+            long_term_memory.list_memories,
+            member=member,
+            category=category,
+            limit=limit,
+        )
+    return web.json_response({
+        "ok": True,
+        "total": long_term_memory.count_active(),
+        "mode": "semantic_search" if q else "timeline",
+        "items": items,
+    })
+
+
+async def _handle_ltm_create(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "message": "请求体必须为 JSON"}, status=400)
+    content = str(body.get("content") or "").strip()
+    if not content:
+        return web.json_response({"ok": False, "message": "记忆内容不能为空"}, status=400)
+    member = str(body.get("member") or "family").strip() or "family"
+    category = str(body.get("category") or "fact").strip().lower()
+    importance = int(body.get("importance") or 3)
+    pinned = bool(body.get("pinned", False))
+    event_date = str(body.get("event_date") or "").strip()
+    ctx = await asyncio.to_thread(hc_db.load_agent_context)
+    item, op = await long_term_memory.add_memory(
+        content=content,
+        api_key=ctx.dashscope_api_key,
+        member=member,
+        category=category,
+        importance=importance,
+        pinned=pinned,
+        source="manual",
+        event_date=event_date,
+    )
+    return web.json_response({"ok": True, "op": op, "message": "已写入长期记忆库" if op == "added" else "已合并更新相似记忆", "item": item})
+
+
+async def _handle_ltm_patch(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    mem_id = request.match_info.get("id", "").strip()
+    if not mem_id:
+        return web.json_response({"ok": False, "message": "缺少记忆 ID"}, status=400)
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "message": "请求体必须为 JSON"}, status=400)
+    ctx = await asyncio.to_thread(hc_db.load_agent_context)
+    updated = await long_term_memory.update_memory(
+        mem_id,
+        api_key=ctx.dashscope_api_key,
+        content=body.get("content") if "content" in body else None,
+        member=body.get("member") if "member" in body else None,
+        category=body.get("category") if "category" in body else None,
+        importance=int(body["importance"]) if "importance" in body and body["importance"] is not None else None,
+        pinned=bool(body["pinned"]) if "pinned" in body else None,
+        event_date=body.get("event_date") if "event_date" in body else None,
+    )
+    if not updated:
+        return web.json_response({"ok": False, "message": "未找到该长期记忆"}, status=404)
+    return web.json_response({"ok": True, "message": "已更新长期记忆", "item": updated})
+
+
+async def _handle_ltm_delete(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    mem_id = request.match_info.get("id", "").strip()
+    ok = await asyncio.to_thread(long_term_memory.delete_memory, mem_id)
+    if not ok:
+        return web.json_response({"ok": False, "message": "未找到该长期记忆"}, status=404)
+    return web.json_response({"ok": True, "message": "已删除该条长期记忆"})
+
+
+async def _handle_ltm_seed(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    ctx = await asyncio.to_thread(hc_db.load_agent_context)
+    prof = family_memory.load(ctx.summary_memory)
+    seeded = await long_term_memory.seed_from_family_profile(prof, api_key=ctx.dashscope_api_key)
+    backfilled = await long_term_memory.backfill_embeddings(ctx.dashscope_api_key, limit=100)
+    return web.json_response({
+        "ok": True,
+        "seeded": seeded,
+        "backfilled": backfilled,
+        "total": long_term_memory.count_active(),
+        "message": f"已同步档案新增 {seeded} 条记忆，补全向量索引 {backfilled} 条（共 {long_term_memory.count_active()} 条）",
+    })
 
 
 # -------------------- Voiceprints & Chats & Music --------------------
@@ -934,6 +1058,11 @@ async def start_console_server(host: str = "0.0.0.0", port: int = CONSOLE_PORT) 
     app.router.add_put("/api/brain/config", _handle_brain_put)
     app.router.add_get("/api/memory", _handle_memory_get)
     app.router.add_put("/api/memory", _handle_memory_put)
+    app.router.add_get("/api/memories", _handle_ltm_list)
+    app.router.add_post("/api/memories", _handle_ltm_create)
+    app.router.add_patch("/api/memories/{id}", _handle_ltm_patch)
+    app.router.add_delete("/api/memories/{id}", _handle_ltm_delete)
+    app.router.add_post("/api/memories/seed", _handle_ltm_seed)
     app.router.add_get("/api/voiceprints", _handle_voiceprints_list)
     app.router.add_patch("/api/voiceprints/{id}", _handle_voiceprint_patch)
     app.router.add_delete("/api/voiceprints/{id}", _handle_voiceprint_delete)

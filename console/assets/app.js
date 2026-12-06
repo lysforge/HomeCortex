@@ -190,9 +190,9 @@ async function loadOverview() {
       <div class="kpi-sub">健康线路 ${hubStats.live_streams_healthy ?? 0} 条 · IPv4 优先</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">家庭成员声纹 / 记忆</div>
-      <div class="kpi-val">${b.voiceprints_count ?? 0} / ${b.memory_members_count ?? 0}</div>
-      <div class="kpi-sub">本地 ONNX 实时声纹识人</div>
+      <div class="kpi-label">声纹 / 长期记忆库</div>
+      <div class="kpi-val">${b.voiceprints_count ?? 0} / ${b.long_term_memories_count ?? 0}</div>
+      <div class="kpi-sub">成员档案 ${b.memory_members_count ?? 0} 人 · 向量混合检索</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">在线终端 / 本地曲库</div>
@@ -575,6 +575,110 @@ async function loadBrainAndMemory() {
   state.memory = memRes.memory || { shared_notes: "", members: {} };
   document.getElementById("memSharedNotes").value = state.memory.shared_notes || "";
   renderMemoryMembers();
+  refreshLtmMemberOptions();
+  await loadLongTermMemories();
+}
+
+function refreshLtmMemberOptions() {
+  const sel = document.getElementById("ltmMemberFilter");
+  if (!sel) return;
+  const cur = sel.value;
+  const names = Object.keys((state.memory && state.memory.members) || {});
+  sel.innerHTML = `<option value="">全部家人</option><option value="family">全家通用</option>` +
+    names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+  if (cur) sel.value = cur;
+}
+
+async function loadLongTermMemories() {
+  const listEl = document.getElementById("ltmTimelineList");
+  const statsEl = document.getElementById("ltmStatsText");
+  if (!listEl) return;
+  const q = (document.getElementById("ltmSearchInput")?.value || "").trim();
+  const member = document.getElementById("ltmMemberFilter")?.value || "";
+  const category = document.getElementById("ltmCatFilter")?.value || "";
+  const qs = new URLSearchParams();
+  if (q) qs.set("q", q);
+  if (member) qs.set("member", member);
+  if (category) qs.set("category", category);
+  qs.set("limit", "100");
+
+  const res = await api(`/api/memories?${qs.toString()}`);
+  if (!res.ok) return;
+  const items = res.items || [];
+  if (statsEl) {
+    const modeLabel = res.mode === "semantic_search" ? `语义命中 ${items.length} 条` : `共收录 ${res.total ?? items.length} 条长期原子记忆`;
+    statsEl.textContent = `${modeLabel} · SQLite 混合向量 + 中文双字检索 · 支持语音说「小爱记住…」「上次…」`;
+  }
+  if (!items.length) {
+    listEl.innerHTML = `<p class="muted sm">${q ? "没有检索到相关长期记忆，换个关键词试试。" : "长期记忆库暂无条目，可点击右上角「从档案同步」或对小爱说「记住…」。"}</p>`;
+    return;
+  }
+  listEl.innerHTML = items.map((it) => {
+    const who = it.member === "family" ? "全家" : it.member;
+    const scoreTag = it.score != null ? `<span class="pill accent">相关度 ${Math.round(it.score * 100)}%</span>` : "";
+    const vecTag = it.has_embedding ? `<span class="pill ok">向量</span>` : `<span class="pill">词法</span>`;
+    const pinTag = it.pinned ? `<span class="pill accent">📌 置顶</span>` : "";
+    const dt = it.event_date || fmtTime(it.updated_at);
+    return `
+      <div class="list-row" style="align-items:flex-start;gap:12px">
+        <div style="flex:1">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:4px">
+            ${pinTag}
+            <span class="pill">${esc(who)}</span>
+            <span class="pill">${esc(it.category_label || it.category)}</span>
+            ${vecTag}
+            ${scoreTag}
+            <span class="muted xs">${esc(dt)} · 回忆 ${it.recall_count || 0} 次</span>
+          </div>
+          <div style="font-size:14px;line-height:1.5">${esc(it.content)}</div>
+        </div>
+        <div class="btn-row" style="flex-shrink:0">
+          <button class="btn ghost sm" onclick='togglePinLongTermMemory(${JSON.stringify(it.id)}, ${it.pinned ? "false" : "true"})'>${it.pinned ? "取消置顶" : "置顶"}</button>
+          <button class="btn danger sm" onclick='deleteLongTermMemory(${JSON.stringify(it.id)})'>删除</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function addLongTermMemory() {
+  const content = document.getElementById("ltmNewContent").value.trim();
+  const member = document.getElementById("ltmNewMember").value.trim() || "family";
+  const category = document.getElementById("ltmNewCat").value || "fact";
+  const pinned = Boolean(document.getElementById("ltmNewPin").checked);
+  if (!content) return toast("请先输入记忆内容");
+  const res = await api("/api/memories", {
+    method: "POST",
+    body: { content, member, category, importance: pinned ? 5 : 4, pinned },
+  });
+  toast(res.message || "已写入长期记忆");
+  if (res.ok) {
+    document.getElementById("ltmNewContent").value = "";
+    document.getElementById("ltmNewPin").checked = false;
+    await loadLongTermMemories();
+  }
+}
+
+async function togglePinLongTermMemory(id, pinned) {
+  const res = await api(`/api/memories/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: { pinned },
+  });
+  toast(res.message || "已更新");
+  if (res.ok) await loadLongTermMemories();
+}
+
+async function deleteLongTermMemory(id) {
+  if (!confirm("确认删除这条长期记忆吗？")) return;
+  const res = await api(`/api/memories/${encodeURIComponent(id)}`, { method: "DELETE" });
+  toast(res.message || "已删除");
+  if (res.ok) await loadLongTermMemories();
+}
+
+async function seedLongTermMemories() {
+  const res = await api("/api/memories/seed", { method: "POST" });
+  toast(res.message || "同步完成");
+  if (res.ok) await loadLongTermMemories();
 }
 
 function renderMemoryMembers() {

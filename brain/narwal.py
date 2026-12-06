@@ -664,6 +664,8 @@ async def _mqtt_session_exchange(
             await writer.drain()
 
             if not need_resp:
+                # Give broker/TLS stack time to deliver QoS 0 PUBLISH before DISCONNECT
+                await asyncio.sleep(0.35)
                 responses.append(b"")
                 continue
             if topic_suffix in ("common/active_robot_publish", "common/notify_app_event", "status/get_device_base_status"):
@@ -892,15 +894,16 @@ class NarwalHub:
         rooms_str = "、".join(rooms) if rooms else "尚未同步房间地图"
         st = self._last_status
         extra = ""
-        if st:
+        # Only inject cached status if fresh (< 5 min); stale cache misleads Qwen into skipping live status check
+        if st and self._last_status_ts > 0 and (time.time() - self._last_status_ts) < 300:
             parts = []
             if st.get("state_text"):
                 parts.append(str(st["state_text"]))
             if st.get("battery") is not None:
                 parts.append(f"电量{st['battery']}%")
             if parts:
-                extra = f"，最近状态：{'，'.join(parts)}"
-        return f"云鲸扫地机器人：{name}（已绑定，房间：{rooms_str}{extra}）。可用 control_vacuum 工具查询状态、全屋/分区清扫、暂停、继续、回基站充电、洗烘拖布或查找机器人。"
+                extra = f"，近期状态：{'，'.join(parts)}"
+        return f"云鲸扫地机器人：{name}（已绑定，房间：{rooms_str}{extra}）。查实时电量/状态或控制清扫/暂停/回充/停止洗拖布/呼叫定位均必须调用 control_vacuum 工具。"
 
     async def _get_session(self) -> "ClientSession":
         import aiohttp
@@ -1443,17 +1446,25 @@ class NarwalHub:
             code, desc = parse_command_result(resps[-1])
             scope_txt = f"「{'、'.join(target_room_names)}」" if target_room_names else "全屋"
             if code in (1, 3):
+                self._last_status = {**self._last_status, "state_text": f"正在{scope_txt}{mode_zh}清扫", "paused": False}
+                self._last_status_ts = time.time()
                 return {"ok": True, "message": f"已让{name}开始{scope_txt}{mode_zh}清扫。", "code": code}
             return {"ok": False, "message": f"启动{name}清扫失败：{desc}。", "code": code}
 
         if act == "pause":
             resps = await self._mqtt_with_retry([("task/pause", b"", True)], timeout=10.0)
             code, desc = parse_command_result(resps[-1])
+            if code in (1, 3):
+                self._last_status = {**self._last_status, "state_text": "已暂停", "paused": True}
+                self._last_status_ts = time.time()
             return {"ok": code in (1, 3), "message": f"已暂停{name}。" if code in (1, 3) else f"暂停失败：{desc}。"}
 
         if act == "resume":
             resps = await self._mqtt_with_retry([("task/resume", b"", True)], timeout=10.0)
             code, desc = parse_command_result(resps[-1])
+            if code in (1, 3):
+                self._last_status = {**self._last_status, "state_text": "正在清扫中", "paused": False}
+                self._last_status_ts = time.time()
             return {"ok": code in (1, 3), "message": f"已让{name}继续清扫。" if code in (1, 3) else f"继续清扫失败：{desc}。"}
 
         if act in ("return_dock", "recall", "dock", "charge"):
@@ -1461,14 +1472,46 @@ class NarwalHub:
             code, desc = parse_command_result(resps[-1])
             if code in (1, 3, 6):
                 msg = f"{name}已经在基站里了。" if code == 6 else f"已让{name}返回基站充电。"
+                self._last_status = {**self._last_status, "state_text": "在基站充电待机" if code == 6 else "正在返回基站", "paused": False}
+                self._last_status_ts = time.time()
                 return {"ok": True, "message": msg}
             return {"ok": False, "message": f"召回基站失败：{desc}。"}
 
-        if act in ("stop", "end"):
-            # YJCC012 may apply force_end silently without replying
-            body = _pb_bytes(2, b"\x01\x02")
-            await self._mqtt_with_retry([("task/force_end", body, False)], timeout=10.0)
-            return {"ok": True, "message": f"已结束{name}的当前任务。"}
+        if act in ("stop", "end", "stop_wash", "end_wash"):
+            # Official Narwal J3 app uses empty body on `task/force_end` to stop both active
+            # cleaning AND station mop washing/drying; some older firmware applies silently
+            # without replying, or expects legacy body `12 02 01 02` for active cleaning.
+            stopped_ok = False
+            try:
+                resps = await self._mqtt_with_retry([("task/force_end", b"", True)], timeout=3.5)
+                code, desc = parse_command_result(resps[-1])
+                if code in (1, 3):
+                    stopped_ok = True
+                else:
+                    log.info("task/force_end(empty) returned code=%s (%s), trying legacy body + task/cancel", code, desc)
+            except NarwalMqttError:
+                # J3 frequently executes `task/force_end` silently without returning a response;
+                # send legacy body as a best-effort secondary signal too so cleaning & station tasks both stop.
+                stopped_ok = True
+
+            if not stopped_ok:
+                try:
+                    resps2 = await self._mqtt_with_retry([("task/force_end", _pb_bytes(2, b"\x01\x02"), True)], timeout=3.5)
+                    c2, _ = parse_command_result(resps2[-1])
+                    stopped_ok = c2 in (1, 3)
+                except NarwalMqttError:
+                    stopped_ok = True
+
+            if not stopped_ok:
+                try:
+                    await self._mqtt_with_retry([("task/cancel", b"", False)], timeout=5.0)
+                    stopped_ok = True
+                except Exception:
+                    pass
+
+            self._last_status = {**self._last_status, "state_text": "已停止待机", "paused": False}
+            self._last_status_ts = time.time()
+            return {"ok": True, "message": f"已发送停止指令，结束{name}当前任务（含清洗/烘干拖布）。"}
 
         if act in ("wash_and_dry", "wash_mop", "dry_mop"):
             topic_map = {
@@ -1479,6 +1522,9 @@ class NarwalHub:
             topic, label = topic_map[act]
             resps = await self._mqtt_with_retry([(topic, b"", True)], timeout=10.0)
             code, desc = parse_command_result(resps[-1])
+            if code in (1, 3):
+                self._last_status = {**self._last_status, "state_text": f"正在{label}", "paused": False}
+                self._last_status_ts = time.time()
             return {"ok": code in (1, 3), "message": f"已让{name}开始{label}。" if code in (1, 3) else f"{label}失败：{desc}。"}
 
         if act in ("find_robot", "locate", "yell"):

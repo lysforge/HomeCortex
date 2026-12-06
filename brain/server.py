@@ -23,6 +23,7 @@ from db import (
 )
 from greetings import GreetingCache, REALTIME_MODEL, REALTIME_URL
 from memory import family_memory
+from memory_store import long_term_memory
 from music import (
     MusicPlan,
     load_last_music_plan,
@@ -73,6 +74,9 @@ def _build_instructions(ctx: AgentContext, extra_note: str = "") -> str:
     shared = str(mem_data.get("shared_notes") or ctx.summary_memory or "").strip()
     if shared:
         parts.append(f"[家庭共享记忆]\n{shared}")
+    ltm_block = long_term_memory.get_pinned_prompt_block(limit=8)
+    if ltm_block:
+        parts.append(ltm_block)
     if ctx.voiceprints:
         names = "、".join(
             f"{vp.name}({vp.introduce})" if vp.introduce else vp.name
@@ -126,6 +130,10 @@ class DeviceSession:
         self.audio_started_for_resp: bool = False
         self.resp_had_tool_call: bool = False
         self.turn_called_tv_tool: bool = False
+        self.turn_called_vacuum_tool: bool = False
+        self.last_vacuum_turn_ts: float = 0.0
+        self.consecutive_noise_turns: int = 0
+        self.turn_asr_ready = asyncio.Event()
         self.turn_user_text: str = ""
         self.resp_transcript: list[str] = []
 
@@ -290,6 +298,8 @@ class DeviceSession:
         self.audio_started_for_resp = False
         self.resp_had_tool_call = False
         self.turn_called_tv_tool = False
+        self.turn_called_vacuum_tool = False
+        self.turn_asr_ready.clear()
         self.turn_user_text = ""
         self.resp_transcript = []
         self.last_user_pcm = bytes(self.turn_pcm)
@@ -576,6 +586,9 @@ class DeviceSession:
                     user_text = str(ev.get("transcript") or "").strip()
                     if user_text:
                         self.turn_user_text = user_text
+                        self.turn_asr_ready.set()
+                        if re.search(r"(云鲸|小鲸|小云|扫地|拖地|基站|洗拖布|烘干|清扫|打扫)", user_text):
+                            self.last_vacuum_turn_ts = time.monotonic()
                         spk = self.current_speaker_name or ""
                         log.info("USER_ASR (turn=%d speaker=%s): %s", self.current_turn_id, spk or "?", user_text)
                         self.speaker_turns.append(("user", spk, user_text))
@@ -592,6 +605,8 @@ class DeviceSession:
                                 16000,
                             )
                         )
+                    else:
+                        self.turn_asr_ready.set()
 
                 elif etype == "response.audio.delta":
                     delta = ev.get("delta")
@@ -639,8 +654,7 @@ class DeviceSession:
                     if reply_text:
                         log.info("ASSISTANT_REPLY (turn=%d kind=%s): %s", self.current_turn_id, resp_kind, reply_text)
                         self.speaker_turns.append(("assistant", self.current_speaker_name, reply_text))
-                        # Anti-hallucination safety net: if Qwen claimed it started playing a TV show/channel
-                        # without actually invoking play_tv, dispatch play_tv now and end followup listening.
+                        # Anti-hallucination safety net 1: TV playback claimed without calling play_tv
                         if resp_kind == "speech" and not self.turn_called_tv_tool:
                             recovered = self._detect_missed_tv_play(self.turn_user_text, reply_text)
                             if recovered is not None:
@@ -658,6 +672,36 @@ class DeviceSession:
                                         speaker=self.current_speaker_name or "",
                                     )
                                 )
+                        # Anti-hallucination safety net 2: Vacuum action claimed without calling control_vacuum
+                        if resp_kind == "speech" and not self.turn_called_vacuum_tool:
+                            vac_rec = self._detect_missed_vacuum_call(
+                                self.turn_user_text,
+                                reply_text,
+                                self.speaker_turns[:-1],
+                            )
+                            if vac_rec is not None:
+                                v_action, v_kwargs = vac_rec
+                                log.warning(
+                                    "Recovered missed vacuum tool call (turn=%d): action=%s kwargs=%s (user=%r reply=%r)",
+                                    self.current_turn_id, v_action, v_kwargs, self.turn_user_text, reply_text,
+                                )
+                                self.turn_called_vacuum_tool = True
+                                self.last_vacuum_turn_ts = time.monotonic()
+                                self.should_end = True
+                                asyncio.create_task(narwal_hub.execute_action(v_action, **v_kwargs))
+                        # Auto-end when Qwen speaks a clear farewell/dismissal but forgets end_conversation
+                        if resp_kind == "speech" and not self.should_end and self._is_farewell_reply(reply_text):
+                            log.info("Auto-ending session on farewell reply (turn=%d)", self.current_turn_id)
+                            self.should_end = True
+                        # Break follow-up noise echo loops ("又。" -> "我在呢" -> "他怎么。" -> "我在呢")
+                        if resp_kind == "speech" and self.turn_activation == "followup" and not self.turn_called_tv_tool and not self.turn_called_vacuum_tool:
+                            if self._is_followup_noise_reply(self.turn_user_text, reply_text):
+                                self.consecutive_noise_turns += 1
+                                if self.consecutive_noise_turns >= 2:
+                                    log.info("Auto-ending session after %d consecutive followup noise turns", self.consecutive_noise_turns)
+                                    self.should_end = True
+                            else:
+                                self.consecutive_noise_turns = 0
                         asyncio.create_task(
                             asyncio.to_thread(
                                 save_chat_record,
@@ -817,19 +861,116 @@ class DeviceSession:
         return None
 
     @staticmethod
-    def _is_blocked_vacuum_call(user_text: str, action: str) -> Optional[str]:
+    def _is_farewell_reply(reply_text: str) -> bool:
+        r = (reply_text or "").strip()
+        if not r or r.endswith(("？", "?")):
+            return False
+        return bool(re.search(
+            r"(拜拜|再见|路上小心|这就去睡觉|去睡觉啦|晚安|有需要随时叫我|先这样[啦吧]?|我先退下|我先休息|下次见|待会儿见)",
+            r,
+        ))
+
+    @staticmethod
+    def _is_followup_noise_reply(user_text: str, reply_text: str) -> bool:
+        u = re.sub(r"[，。！？、,.!?\s]+", "", user_text or "")
+        r = (reply_text or "").strip()
+        if len(u) <= 3 and re.search(r"(我在呢|我在听|怎么啦|有什么需要|没听清)", r):
+            return True
+        return False
+
+    @staticmethod
+    def _detect_missed_vacuum_call(
+        user_text: str,
+        reply_text: str,
+        prior_turns: list[tuple[str, str, str]],
+    ) -> Optional[tuple[str, dict[str, Any]]]:
+        """Catch Qwen Realtime hallucinations where it claims to start/stop/dock Narwal without calling control_vacuum."""
+        if not narwal_hub.is_configured:
+            return None
+        u = (user_text or "").strip()
+        r = (reply_text or "").strip()
+        if not u or not r:
+            return None
+        # Never fire on clarifying questions
+        if re.search(r"(吗[？?]?$|哪[个里]|什么模式|[？?]$)", r):
+            return None
+        # Reply must explicitly assert a vacuum/robot action
+        robot_name = narwal_hub.device_label()
+        vac_mentioned_in_reply = (
+            (robot_name and robot_name in r)
+            or bool(re.search(r"(小鲸灵|云鲸|扫地机|扫地机器人)", r))
+        )
+        if not vac_mentioned_in_reply:
+            return None
+
+        last_asst = next((t for role, _, t in reversed(prior_turns[-4:]) if role == "assistant"), "")
+        user_confirmed = bool(re.match(r"^(好|好的|好嘞|行|可以|去吧|来吧|是的|对|嗯)[。！!~]?$", u))
+        user_vac_intent = bool(re.search(
+            r"(云鲸|小鲸|小云|扫地|拖地|打扫|清扫|出来|回去|回家|回来|回充|基站|暂停|继续|停|洗拖布|烘干)",
+            u,
+        )) or (user_confirmed and bool(re.search(r"(扫地|扫个地|拖地|清扫|回基站|回充|洗拖布)", last_asst)))
+        if not user_vac_intent:
+            return None
+
+        if re.search(r"(回基站|回去充电|返回基站|回充)", r) and (re.search(r"(回|充|基站|归位)", u) or user_confirmed):
+            return ("return_dock", {})
+        if re.search(r"(停止工作|停止洗|结束.*任务|已经停)", r) and (re.search(r"(停|别洗|别扫|结束|关)", u) or user_confirmed):
+            return ("stop", {})
+        if re.search(r"(已暂停|暂停了)", r) and re.search(r"暂停", u):
+            return ("pause", {})
+        if re.search(r"(洗.*拖布|烘干拖布)", r) and re.search(r"(洗|烘)", u):
+            return ("wash_and_dry", {})
+        if re.search(r"(开始|出发|这就让|这就去|去).*(扫地|扫个地|扫一下|拖地|拖个地|拖一下|清扫|托管|扫拖|单扫|只扫|单拖|只拖)", r):
+            mode = "smart"
+            if re.search(r"(先扫后拖)", u + r):
+                mode = "sweep_then_mop"
+            elif re.search(r"(扫拖同时|又扫又拖)", u + r):
+                mode = "sweep_and_mop"
+            elif re.search(r"(只扫|单扫|光扫)", u + r):
+                mode = "sweep"
+            elif re.search(r"(只拖|单拖|光拖)", u + r):
+                mode = "mop"
+            known_rooms = [str(rm.get("name") or "") for rm in (narwal_hub.public_config().get("rooms") or []) if rm.get("name")]
+            picked_rooms = [rn for rn in known_rooms if rn and (rn in u or rn in r)]
+            kwargs: dict[str, Any] = {"mode": mode}
+            if picked_rooms and "全屋" not in u and "全屋" not in r:
+                kwargs["rooms"] = picked_rooms
+            return ("start_clean", kwargs)
+        return None
+
+    @staticmethod
+    def _is_blocked_vacuum_call(user_text: str, action: str, recent_vacuum_context: bool = False) -> Optional[str]:
         """Prevent ambient chatter or TV dialogue from accidentally starting/stopping the Narwal vacuum."""
         u = (user_text or "").strip()
         if not u:
             return None
         vac_kw = re.search(
-            r"(云鲸|扫地|拖地|扫拖|打扫|清扫|清理|托管|鲸灵|机器人|吸尘|回充|基站|充电|洗拖布|烘干|拖布|耗材|尘盒|"
-            r"暂停|继续|停|结束|在哪|找到|呼叫|电量|状态|房间|地图|客厅|餐厅|厨房|卧室|主卧|次卧|卫生间|书房|阳台)",
+            r"(云鲸|小鲸|小云|扫地|拖地|扫拖|打扫|清扫|清理|托管|鲸灵|机器人|吸尘|回充|基站|充电|洗拖布|烘干|拖布|耗材|尘盒|"
+            r"回去|回家|回来|归位|回站|出来|暂停|继续|停|别扫|别拖|别洗|结束|在哪|找到|呼叫|电量|状态|房间|地图|"
+            r"客厅|餐厅|厨房|卧室|主卧|次卧|卫生间|书房|阳台)",
             u,
             re.IGNORECASE,
         )
-        if not vac_kw:
-            return "刚才听到的内容不是扫地机器人控制指令（疑似环境杂音），禁止操作云鲸扫地机！请直接调用 end_conversation 结束对话。"
+        if vac_kw:
+            return None
+        if recent_vacuum_context and re.search(r"^(好|好的|行|可以|去吧|来吧|是的|对|嗯|算了|不用|别去了)", u):
+            return None
+        return "刚才听到的内容不是扫地机器人控制指令（疑似环境杂音），禁止操作云鲸扫地机！请直接调用 end_conversation 结束对话。"
+
+    @staticmethod
+    def _is_blocked_memory_save(user_text: str) -> Optional[str]:
+        """Ensure ambient noise never triggers unwanted save_memory writes."""
+        u = (user_text or "").strip()
+        if not u:
+            return None
+        if len(re.sub(r"[，。！？、,.!?\s]+", "", u)) <= 2:
+            return "刚才听到的内容太短（疑似环境杂音），禁止写入记忆！"
+        mem_kw = re.search(
+            r"(记住|记一下|记下来|记着|别忘|提醒|备忘|过敏|喜欢|不喜欢|讨厌|爱吃|不爱吃|生日|密码|放在|在哪|药|疫苗|医院|体检|学会|单词|去过|去了|忘掉|删掉|删除|取消)",
+            u,
+        )
+        if not mem_kw:
+            return "刚才听到的内容不包含明确记忆或遗忘意图（疑似环境杂音），禁止修改长期记忆！"
         return None
 
     def _needs_playback_target_clarification(self, user_text: str, fn_name: str, parsed_args: dict[str, Any]) -> bool:
@@ -853,14 +994,42 @@ class DeviceSession:
         # Ambiguous play request like "播放汪汪队" / "放一下小猪佩奇" / "播放三国演义"
         return bool(re.search(r"(播|放)", u))
 
+    async def _abort_hallucinated_tool_silently(self, ws: Any, fn_name: str, parsed_args: dict[str, Any]) -> None:
+        """Silently drop ambient-noise hallucinated tool calls without letting Qwen speak lies out loud."""
+        log.warning("Silently dropped hallucinated %s on noise (user=%r args=%s)", fn_name, self.turn_user_text, parsed_args)
+        self.response_in_flight = False
+        self.resp_had_tool_call = False
+        self.audio_started_for_resp = False
+        self.should_end = False
+        self.resp_transcript = []
+        try:
+            await self.send_json({
+                "type": "audio_end",
+                "kind": "speech",
+                "turn_id": self.current_turn_id,
+                "continue_dialog": False,
+            })
+        except Exception:
+            pass
+        if self.qwen_ws is ws:
+            asyncio.create_task(self.close_upstream(save_memory=False))
+
     async def _run_tool_and_reply(self, ws: Any, fn_name: str, call_id: str, parsed_args: dict[str, Any]) -> None:
+        # Wait briefly for async ASR transcription so intent guards never race with empty turn_user_text
+        if not self.turn_user_text and not self.turn_asr_ready.is_set():
+            try:
+                await asyncio.wait_for(self.turn_asr_ready.wait(), timeout=0.35)
+            except asyncio.TimeoutError:
+                pass
+
         # Hard server-side intent guards against Qwen Realtime hallucinations on ambient audio / TV requests
         if fn_name == "play_music":
             block_reason = self._is_blocked_music_call(self.turn_user_text)
             if block_reason:
-                log.warning("Blocked hallucinated play_music (user=%r args=%s)", self.turn_user_text, parsed_args)
                 if "环境杂音" in block_reason:
-                    self.should_end = True
+                    await self._abort_hallucinated_tool_silently(ws, fn_name, parsed_args)
+                    return
+                log.warning("Redirected play_music to TV (user=%r args=%s)", self.turn_user_text, parsed_args)
                 if self.qwen_ws is ws:
                     self.audio_started_for_resp = False
                     self.resp_transcript = []
@@ -893,31 +1062,24 @@ class DeviceSession:
             act = str(parsed_args.get("action") or "").strip().lower()
             block_reason = self._is_blocked_tv_control(self.turn_user_text, act)
             if block_reason:
-                log.warning("Blocked hallucinated control_tv (user=%r args=%s)", self.turn_user_text, parsed_args)
-                self.should_end = True
-                if self.qwen_ws is ws:
-                    self.audio_started_for_resp = False
-                    self.resp_transcript = []
-                    await ws.send(json.dumps({
-                        "type": "conversation.item.create",
-                        "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps({"ok": False, "error": block_reason}, ensure_ascii=False)},
-                    }))
-                    await ws.send(json.dumps({"type": "response.create"}))
+                await self._abort_hallucinated_tool_silently(ws, fn_name, parsed_args)
                 return
         elif fn_name == "control_vacuum":
             act = str(parsed_args.get("action") or "").strip().lower()
-            block_reason = self._is_blocked_vacuum_call(self.turn_user_text, act)
+            recent_vac = (time.monotonic() - self.last_vacuum_turn_ts) < 120.0
+            block_reason = self._is_blocked_vacuum_call(self.turn_user_text, act, recent_vacuum_context=recent_vac)
             if block_reason:
-                log.warning("Blocked hallucinated control_vacuum (user=%r args=%s)", self.turn_user_text, parsed_args)
+                await self._abort_hallucinated_tool_silently(ws, fn_name, parsed_args)
+                return
+            self.turn_called_vacuum_tool = True
+            self.last_vacuum_turn_ts = time.monotonic()
+            # After issuing a physical vacuum action (clean/pause/resume/dock/stop/wash), end followup to avoid robot noise pickup
+            if act not in ("status", "consumables", "refresh_rooms", "find_robot"):
                 self.should_end = True
-                if self.qwen_ws is ws:
-                    self.audio_started_for_resp = False
-                    self.resp_transcript = []
-                    await ws.send(json.dumps({
-                        "type": "conversation.item.create",
-                        "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps({"ok": False, "error": block_reason}, ensure_ascii=False)},
-                    }))
-                    await ws.send(json.dumps({"type": "response.create"}))
+        elif fn_name == "save_memory":
+            block_reason = self._is_blocked_memory_save(self.turn_user_text)
+            if block_reason:
+                await self._abort_hallucinated_tool_silently(ws, fn_name, parsed_args)
                 return
 
         def _on_music_plan(plan: MusicPlan) -> None:
@@ -958,6 +1120,59 @@ class DeviceSession:
                 clean_res["offline"] = True
             return json.dumps(clean_res, ensure_ascii=False)
 
+        async def _on_memory_tool(tool_name: str, m_args: dict[str, Any]) -> str:
+            api_key = self.ctx.dashscope_api_key
+            if tool_name == "save_memory":
+                op = str(m_args.get("operation") or "save").strip().lower()
+                content = str(m_args.get("content") or "").strip()
+                member = str(m_args.get("member") or "").strip() or (self.current_speaker_name or "family")
+                if not content:
+                    return "请告诉我具体要记住什么内容。"
+                if op == "forget":
+                    deleted = await long_term_memory.forget_by_query(content, api_key=api_key, member=member if member != "family" else "")
+                    if not deleted:
+                        return f"长期记忆库里没有找到与「{content}」匹配的记忆。"
+                    items_txt = "；".join(d["content"] for d in deleted)
+                    return f"已从长期记忆库删除：{items_txt}"
+                category = str(m_args.get("category") or "fact").strip().lower()
+                importance = int(m_args.get("importance") or (5 if category == "health" else 4))
+                pinned = bool(m_args.get("pinned", category in ("health", "home") or importance >= 5))
+                event_date = str(m_args.get("event_date") or "").strip()
+                saved, status_op = await long_term_memory.add_memory(
+                    content=content,
+                    api_key=api_key,
+                    member=member,
+                    category=category,
+                    importance=importance,
+                    pinned=pinned,
+                    source="voice_explicit",
+                    event_date=event_date,
+                )
+                who_txt = "全家" if saved["member"] == "family" else saved["member"]
+                verb = "已更新" if status_op == "updated" else "已牢牢记住"
+                return f"{verb}（{who_txt} · {saved['category_label']}）：{saved['content']}"
+
+            # recall_memory
+            query = str(m_args.get("query") or "").strip()
+            member = str(m_args.get("member") or "").strip()
+            category = str(m_args.get("category") or "all").strip().lower()
+            limit = max(1, min(10, int(m_args.get("limit") or 6)))
+            hits = await long_term_memory.search(
+                query,
+                api_key=api_key,
+                member=member,
+                category=category,
+                top_k=limit,
+            )
+            if not hits:
+                return f"在家庭长期记忆库里暂时没有查到关于「{query}」的记录，请如实告诉家人还没记过这件事。"
+            lines = [f"从家庭长期记忆库检索到 {len(hits)} 条相关记忆："]
+            for h in hits:
+                who = "全家" if h["member"] == "family" else h["member"]
+                dt = h["event_date"] or datetime.datetime.fromtimestamp(h["updated_at"]).strftime("%Y-%m-%d")
+                lines.append(f"- [{dt}][{who}/{h['category_label']}] {h['content']}")
+            return "\n".join(lines)
+
         result = await execute_tool(
             fn_name,
             parsed_args,
@@ -967,6 +1182,7 @@ class DeviceSession:
             on_device_cmd=_on_dev_cmd,
             on_end_conversation=_on_end,
             on_tvbox_cmd=_on_tvbox_cmd,
+            on_memory_tool=_on_memory_tool,
         )
         log.info("Tool %s result (%d chars): %s", fn_name, len(result), result[:180].replace("\n", " "))
         if self.qwen_ws is not ws:
@@ -1148,6 +1364,8 @@ class DeviceSession:
         self.turn_committed = False
         self.turn_buffer_committed = False
         self.turn_called_tv_tool = False
+        self.turn_called_vacuum_tool = False
+        self.turn_asr_ready.clear()
         self.turn_user_text = ""
         self.should_end = False
         self.pending_music_plan = None
@@ -1358,7 +1576,13 @@ async def handle_client(ws: ServerConnection) -> None:
 async def main() -> None:
     try:
         ctx = load_agent_context()
-        family_memory.load(ctx.summary_memory)
+        prof = family_memory.load(ctx.summary_memory)
+        if long_term_memory.count_active() == 0:
+            seeded = await long_term_memory.seed_from_family_profile(prof, api_key=ctx.dashscope_api_key)
+            if seeded:
+                log.info("Seeded %d initial long-term memories from family profile", seeded)
+        elif ctx.dashscope_api_key:
+            asyncio.create_task(long_term_memory.backfill_embeddings(ctx.dashscope_api_key, limit=30))
         await greeting_cache.ensure_ready(
             ctx.dashscope_api_key,
             member_names=[vp.name for vp in ctx.voiceprints],

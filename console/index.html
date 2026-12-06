@@ -448,6 +448,58 @@
           <div id="memMembersList" class="member-list"></div>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <div>
+            <h3>📚 家庭长期记忆库（语义向量检索 · 原子事实时间轴）</h3>
+            <div class="muted xs" id="ltmStatsText">SQLite 单库混合向量 + 中文双字索引 · 支持小爱说「记住…」「回忆…」实时读写</div>
+          </div>
+          <div class="btn-row">
+            <button class="btn ghost sm" onclick="seedLongTermMemories()">从档案同步 / 补建向量</button>
+            <button class="btn ghost sm" onclick="loadLongTermMemories()">刷新</button>
+          </div>
+        </div>
+
+        <div class="inline-form mb-10" style="flex-wrap:wrap">
+          <input id="ltmSearchInput" placeholder="输入语义检索词（如：过敏、去哪玩、英语单词、提醒…）" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')loadLongTermMemories()" />
+          <select id="ltmMemberFilter" onchange="loadLongTermMemories()" style="width:120px">
+            <option value="">全部家人</option>
+            <option value="family">全家通用</option>
+          </select>
+          <select id="ltmCatFilter" onchange="loadLongTermMemories()" style="width:120px">
+            <option value="">全部分类</option>
+            <option value="preference">喜好偏好</option>
+            <option value="event">生活成长</option>
+            <option value="learning">学习进度</option>
+            <option value="health">健康禁忌</option>
+            <option value="todo">提醒待办</option>
+            <option value="home">家庭信息</option>
+            <option value="fact">日常事实</option>
+          </select>
+          <button class="btn primary sm" onclick="loadLongTermMemories()">语义搜索</button>
+        </div>
+
+        <div class="inline-form mb-12" style="flex-wrap:wrap;padding:10px;border-radius:10px;background:rgba(255,255,255,0.03)">
+          <input id="ltmNewContent" placeholder="手动新增长期记忆（如：宝宝对芒果过敏 / 每年10月全家体检）" style="flex:1;min-width:240px" />
+          <input id="ltmNewMember" placeholder="成员（默认 family）" style="width:125px" />
+          <select id="ltmNewCat" style="width:115px">
+            <option value="fact">日常事实</option>
+            <option value="preference">喜好偏好</option>
+            <option value="event">生活成长</option>
+            <option value="learning">学习进度</option>
+            <option value="health">健康禁忌</option>
+            <option value="todo">提醒待办</option>
+            <option value="home">家庭信息</option>
+          </select>
+          <label class="muted xs" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+            <input id="ltmNewPin" type="checkbox" /> 置顶
+          </label>
+          <button class="btn primary sm" onclick="addLongTermMemory()">+ 写入记忆</button>
+        </div>
+
+        <div id="ltmTimelineList" class="stack-list"></div>
+      </div>
     </section>
 
     <!-- 5. 声纹与对话记录 -->

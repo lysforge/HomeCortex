@@ -133,6 +133,29 @@ CREATE TABLE IF NOT EXISTS hc_chat_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_hc_chat_created ON hc_chat_history(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS hc_memories (
+    id TEXT PRIMARY KEY,
+    member TEXT NOT NULL DEFAULT 'family',
+    category TEXT NOT NULL DEFAULT 'fact',
+    content TEXT NOT NULL,
+    keywords TEXT NOT NULL DEFAULT '',
+    importance INTEGER NOT NULL DEFAULT 3,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    superseded_by TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'auto',
+    embedding BLOB,
+    embed_model TEXT NOT NULL DEFAULT '',
+    event_date TEXT NOT NULL DEFAULT '',
+    recall_count INTEGER NOT NULL DEFAULT 0,
+    last_recalled_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hc_mem_status_member ON hc_memories(status, member, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_hc_mem_pinned ON hc_memories(status, pinned DESC, importance DESC, updated_at DESC);
 """
 
 _LOCK = threading.RLock()

@@ -303,6 +303,75 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "save_memory",
+        "description": "向家庭长期记忆库写入一条需要长期记住的重要信息（或忘掉/删除某条旧记忆）。当家人明确说「记住……」「帮我记一下……」「别忘了……」「以后不要……」「把之前记的那个删掉/忘掉」时必须立刻调用本工具，绝不能只口头答应！严禁记录一次性播放/扫地/查天气指令。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["save", "forget"],
+                    "description": "save=写入或更新长期记忆（默认），forget=按关键词检索并删除/忘掉对应记忆",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "要记住的清晰完整的原子事实（如「宝宝对芒果过敏」「明天上午10点带宝宝打疫苗」「备用钥匙放在玄关抽屉」），或 forget 时要删除的关键词",
+                },
+                "member": {
+                    "type": "string",
+                    "description": "归属成员名（如「宝宝」「爸爸」「妈妈」），属于全家共用或未指定人时填「family」",
+                },
+                "category": {
+                    "type": "string",
+                    "enum": ["preference", "event", "learning", "health", "todo", "home", "fact"],
+                    "description": "记忆分类：preference=喜好忌讳，event=生活成长事件，learning=学习进度，health=健康过敏用药，todo=提醒待办，home=家庭信息物品位置，fact=其他重要事实",
+                },
+                "importance": {
+                    "type": "integer",
+                    "description": "重要程度 1~5（健康过敏/生日/重要家庭信息填 5，日常提醒/偏好填 4，普通事件填 3）",
+                },
+                "pinned": {
+                    "type": "boolean",
+                    "description": "是否置顶常驻大脑提示词（健康禁忌、重要家庭规则或用户特别叮嘱牢记的设为 true）",
+                },
+                "event_date": {
+                    "type": "string",
+                    "description": "可选，相关日期 YYYY-MM-DD（如待办日期或事件发生日期）",
+                },
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "recall_memory",
+        "description": "从家庭长期记忆库语义检索回忆过去记录过的事实、成长事件、备忘提醒、喜好忌讳、学习记录、健康信息或家庭物品位置。当家人问「我之前让你记的……」「上次带孩子去哪玩了」「家里备忘有哪些」「谁对什么过敏」时调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "要回忆检索的自然语言关键词或问题（如「过敏」「游乐场」「明天提醒」「英语单词」）",
+                },
+                "member": {
+                    "type": "string",
+                    "description": "可选，限定某位家庭成员（如「宝宝」）；留空检索全家",
+                },
+                "category": {
+                    "type": "string",
+                    "enum": ["all", "preference", "event", "learning", "health", "todo", "home", "fact"],
+                    "description": "可选分类过滤，默认 all",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "返回条数，默认 6",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "type": "function",
         "name": "end_conversation",
         "description": "当用户明确说再见、拜拜、退下、没事了、晚安、关机等想结束对话时调用。",
         "parameters": {"type": "object", "properties": {}},
@@ -435,6 +504,7 @@ async def execute_tool(
     on_device_cmd: Callable[[dict[str, Any]], Awaitable[None]],
     on_end_conversation: Callable[[], None],
     on_tvbox_cmd: Optional[Callable[[str, dict[str, Any]], Awaitable[str]]] = None,
+    on_memory_tool: Optional[Callable[[str, dict[str, Any]], Awaitable[str]]] = None,
 ) -> str:
     log.info("Executing tool %s args=%s", name, json.dumps(args, ensure_ascii=False))
 
@@ -602,6 +672,11 @@ async def execute_tool(
         except Exception as e:
             log.warning("control_vacuum failed: %s", e)
             return f"控制云鲸扫地机失败：{e}"
+
+    if name in ("save_memory", "recall_memory"):
+        if on_memory_tool is None:
+            return "长期记忆服务暂未启用。"
+        return await on_memory_tool(name, args)
 
     if name == "end_conversation":
         on_end_conversation()
