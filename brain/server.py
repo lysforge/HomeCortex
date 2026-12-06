@@ -31,6 +31,7 @@ from music import (
     stream_music_plan_pcm24,
 )
 from runtime_state import speaker_registry
+from narwal import narwal_hub
 from tools import TOOL_SCHEMAS, execute_tool, get_morning_weather_hint
 from tvbox import tvbox_hub
 from tvbox_web import start_tvbox_admin_server
@@ -81,12 +82,16 @@ def _build_instructions(ctx: AgentContext, extra_note: str = "") -> str:
     tv_summary = tvbox_hub.prompt_summary()
     if tv_summary:
         parts.append(f"[客厅电视状态] {tv_summary}")
+    vac_summary = narwal_hub.prompt_summary()
+    if vac_summary:
+        parts.append(f"[云鲸扫地机状态] {vac_summary}")
     if extra_note:
         parts.append(extra_note)
     parts.append(
         "[核心能力规则]\n"
         "- 当用户让你记住某人的声音、查看记住谁了、或删除某人声纹时，必须调用 enroll_voiceprint 工具（本人说记住我的声音用 use_next_turn=false；转述让下一个人来说用 use_next_turn=true），绝不能只嘴上答应不调工具。\n"
         "- 音箱自身 vs 客厅电视严格区分：控制小爱音箱音乐/音箱音量时调用 play_music / control_speaker；凡是提到「电视/客厅电视/频道/央视/卫视/剧/电影/动画片/换台/电视声音/电视音量/投屏/关电视」或当前客厅电视正在播放且用户说「声音大一点/小一点/静音/暂停/继续/快进/下一集」时，必须调用 play_tv 或 control_tv 工具，严禁调用 play_music！\n"
+        "- 云鲸扫地机器人控制：凡是用户提到「云鲸/扫地机/扫地机器人/扫地/拖地/打扫/清扫/鲸灵托管/回充/回基站/洗拖布/烘干/找扫地机/扫地机电量/耗材」时，必须调用 control_vacuum 工具；支持指定具体房间（如「去扫一下客厅和餐厅」）和模式（鲸灵托管/单扫/单拖/扫拖同时/先扫后拖），严禁只嘴上答应不调工具！\n"
         "- 投放设备不明确时先反问：如果用户只说「播放XX / 放一下XX」，既没说「电视/看/频道/电影/电视剧/动画片」，也没说「音箱/听/歌/儿歌/故事/音乐」，请先简短亲切地反问一句「请问是在电视上放，还是在音箱里放呀？」，等用户回答后再调用对应工具！\n"
         "- 严禁擅自放歌：除非用户明确说出想听歌/儿歌/故事或具体歌名，绝不能因为家庭记忆里写着喜欢周杰伦/贝乐虎，就在听到模糊短句、杂音或电视指令时擅自调用 play_music！\n"
         "- 铁律：严禁在没有实际调用工具的情况下口头声称「已经调大音量」「已经切到CCTV-1」「已经开始播放」「这就给你播XX」——必须先调用对应工具，拿到返回结果后再简短确认；如果用户只说了「电视播放」没说看什么，请反问想看什么，绝不要瞎猜并不调工具假装已播。\n"
@@ -811,6 +816,22 @@ class DeviceSession:
             return "刚才听到的内容不是电视遥控指令（疑似环境杂音），禁止操控电视！请直接调用 end_conversation 静默结束对话。"
         return None
 
+    @staticmethod
+    def _is_blocked_vacuum_call(user_text: str, action: str) -> Optional[str]:
+        """Prevent ambient chatter or TV dialogue from accidentally starting/stopping the Narwal vacuum."""
+        u = (user_text or "").strip()
+        if not u:
+            return None
+        vac_kw = re.search(
+            r"(云鲸|扫地|拖地|扫拖|打扫|清扫|清理|托管|鲸灵|机器人|吸尘|回充|基站|充电|洗拖布|烘干|拖布|耗材|尘盒|"
+            r"暂停|继续|停|结束|在哪|找到|呼叫|电量|状态|房间|地图|客厅|餐厅|厨房|卧室|主卧|次卧|卫生间|书房|阳台)",
+            u,
+            re.IGNORECASE,
+        )
+        if not vac_kw:
+            return "刚才听到的内容不是扫地机器人控制指令（疑似环境杂音），禁止操作云鲸扫地机！请直接调用 end_conversation 结束对话。"
+        return None
+
     def _needs_playback_target_clarification(self, user_text: str, fn_name: str, parsed_args: dict[str, Any]) -> bool:
         """When TV is online and user says '播放汪汪队' without specifying TV vs speaker, ask first."""
         if not tvbox_hub.list_online():
@@ -873,6 +894,21 @@ class DeviceSession:
             block_reason = self._is_blocked_tv_control(self.turn_user_text, act)
             if block_reason:
                 log.warning("Blocked hallucinated control_tv (user=%r args=%s)", self.turn_user_text, parsed_args)
+                self.should_end = True
+                if self.qwen_ws is ws:
+                    self.audio_started_for_resp = False
+                    self.resp_transcript = []
+                    await ws.send(json.dumps({
+                        "type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps({"ok": False, "error": block_reason}, ensure_ascii=False)},
+                    }))
+                    await ws.send(json.dumps({"type": "response.create"}))
+                return
+        elif fn_name == "control_vacuum":
+            act = str(parsed_args.get("action") or "").strip().lower()
+            block_reason = self._is_blocked_vacuum_call(self.turn_user_text, act)
+            if block_reason:
+                log.warning("Blocked hallucinated control_vacuum (user=%r args=%s)", self.turn_user_text, parsed_args)
                 self.should_end = True
                 if self.qwen_ws is ws:
                     self.audio_started_for_resp = False

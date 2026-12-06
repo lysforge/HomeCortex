@@ -14,6 +14,7 @@ from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 
 from music import MusicPlan, resolve_music_plan
+from narwal import narwal_hub
 
 log = logging.getLogger("realtime.tools")
 
@@ -248,6 +249,53 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "device_name": {
                     "type": "string",
                     "description": "可选，目标电视盒子名称，留空默认当前在线盒子",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "control_vacuum",
+        "description": "控制家里的云鲸扫地机器人（Narwal J3 等）：全屋清扫/鲸灵托管、指定房间分区清扫（如客厅、餐厅、主卧、厨房等）、单扫/单拖/扫拖同时/先扫后拖、暂停、继续、返回基站充电、结束当前任务、清洗并烘干拖布、呼叫查找机器人、查询当前状态/电量/耗材余量、或刷新地图房间列表。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "status",
+                        "start_clean",
+                        "pause",
+                        "resume",
+                        "return_dock",
+                        "stop",
+                        "wash_and_dry",
+                        "find_robot",
+                        "consumables",
+                        "refresh_rooms",
+                    ],
+                    "description": "status=查状态/电量，start_clean=开始全屋或指定房间清扫，pause=暂停，resume=继续，return_dock=回基站充电，stop=结束任务，wash_and_dry=洗烘拖布，find_robot=呼叫定位，consumables=查耗材余量，refresh_rooms=刷新地图房间",
+                },
+                "rooms": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "仅 start_clean 指定分区清扫时传入，如 [\"客厅\", \"餐厅\"]；全屋清扫请留空",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["smart", "sweep", "mop", "sweep_and_mop", "sweep_then_mop"],
+                    "description": "清扫模式：smart=鲸灵托管（默认），sweep=只扫地，mop=只拖地，sweep_and_mop=扫拖同时，sweep_then_mop=先扫后拖",
+                },
+                "suction": {
+                    "type": "string",
+                    "enum": ["quiet", "normal", "strong"],
+                    "description": "吸力档位：quiet=静音，normal=标准，strong=强劲",
+                },
+                "humidity": {
+                    "type": "string",
+                    "enum": ["dry", "normal", "wet"],
+                    "description": "拖布湿度：dry=偏干，normal=标准，wet=偏湿",
                 },
             },
             "required": ["action"],
@@ -534,6 +582,26 @@ async def execute_tool(
         if on_tvbox_cmd is None:
             return "电视盒子控制服务暂未启用。"
         return await on_tvbox_cmd("control", args)
+
+    if name == "control_vacuum":
+        action = str(args.get("action") or "status").strip()
+        raw_rooms = args.get("rooms")
+        rooms = [str(r).strip() for r in raw_rooms if str(r).strip()] if isinstance(raw_rooms, list) else None
+        mode = str(args.get("mode") or "smart").strip()
+        suction = str(args.get("suction") or "normal").strip()
+        humidity = str(args.get("humidity") or "normal").strip()
+        try:
+            res = await narwal_hub.execute_action(
+                action,
+                rooms=rooms,
+                mode=mode,
+                suction=suction,
+                humidity=humidity,
+            )
+            return str(res.get("message") or json.dumps(res, ensure_ascii=False))
+        except Exception as e:
+            log.warning("control_vacuum failed: %s", e)
+            return f"控制云鲸扫地机失败：{e}"
 
     if name == "end_conversation":
         on_end_conversation()

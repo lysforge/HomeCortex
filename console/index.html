@@ -80,6 +80,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="14" rx="2.5"/><path d="M8 21h8M12 18v3"/></svg>
         <span>客厅电视遥控</span>
       </button>
+      <button class="nav-item" data-page="vacuum">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 6v2M18 12h-2"/></svg>
+        <span>云鲸扫地机</span>
+      </button>
       <button class="nav-item" data-page="brain">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3a6 6 0 0 0-6 6c0 2.1 1 3.7 2 5l1 3h6l1-3c1-1.3 2-2.9 2-5a6 6 0 0 0-6-6Z"/><path d="M9.5 21h5"/></svg>
         <span>大脑与家庭记忆</span>
@@ -163,6 +167,21 @@
             <span class="pill ok" id="ovBrainModel">-</span>
           </div>
           <div id="ovSpeakerList" class="stack-list"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <h3>🤖 云鲸扫地机器人</h3>
+          <span class="pill" id="ovVacBadge">未绑定</span>
+        </div>
+        <div id="ovVacBody" class="card-body"></div>
+        <div class="quick-bar">
+          <button class="btn primary sm" onclick="runVacuumAction('start_clean', {mode:'smart'})">鲸灵托管</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('pause')">暂停</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('return_dock')">回基站充电</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('wash_and_dry')">洗烘拖布</button>
+          <button class="btn ghost sm" onclick="navigate('vacuum')">绑定 / 分区清扫</button>
         </div>
       </div>
 
@@ -536,6 +555,85 @@
         </div>
       </div>
     </section>
+    <!-- 8. 云鲸扫地机器人 -->
+    <section class="page" id="page-vacuum">
+      <div class="card">
+        <div class="card-hd">
+          <div>
+            <h3 id="vacTitle">🤖 云鲸扫地机器人</h3>
+            <div class="muted xs" id="vacMeta">请先在下方绑定云鲸 App 账号</div>
+          </div>
+          <div class="btn-row">
+            <span class="pill" id="vacStateBadge">未绑定</span>
+            <button class="btn ghost sm" onclick="refreshVacuumLive(true)">刷新实时状态</button>
+            <button class="btn ghost sm" onclick="runVacuumAction('refresh_rooms')">同步房间地图</button>
+          </div>
+        </div>
+        <div id="vacStatusBox" class="card-body"></div>
+        <div class="quick-bar" style="flex-wrap:wrap">
+          <button class="btn primary sm" onclick="runVacuumAction('start_clean', {mode:'smart'})">✨ 鲸灵托管全屋</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('start_clean', {mode:'sweep_and_mop'})">扫拖同时</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('start_clean', {mode:'sweep'})">仅扫地</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('start_clean', {mode:'mop'})">仅拖地</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('pause')">暂停</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('resume')">继续</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('return_dock')">回基站充电</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('wash_and_dry')">清洗并烘干拖布</button>
+          <button class="btn ghost sm" onclick="runVacuumAction('find_robot')">呼叫找机器人</button>
+          <button class="btn danger sm" onclick="runVacuumAction('stop')">结束任务</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <h3>🗺️ 房间分区清扫（点选房间，也可直接对小爱说「让云鲸去扫客厅和餐厅」）</h3>
+          <div class="inline-form">
+            <select id="vacRoomMode" style="width:130px">
+              <option value="smart">鲸灵托管</option>
+              <option value="sweep_and_mop">扫拖同时</option>
+              <option value="sweep">仅扫地</option>
+              <option value="mop">仅拖地</option>
+              <option value="sweep_then_mop">先扫后拖</option>
+            </select>
+            <button class="btn primary sm" onclick="startSelectedRoomsClean()">清扫选中房间</button>
+          </div>
+        </div>
+        <div id="vacRoomGrid" class="quick-bar" style="flex-wrap:wrap"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-hd">
+            <h3>🔑 云鲸 App 账号绑定（中国大陆云端）</h3>
+            <button class="btn danger sm" id="vacUnbindBtn" style="display:none" onclick="clearNarwalConfig()">解除绑定</button>
+          </div>
+          <div class="muted xs mb-10">
+            凭证仅加密保存于您自有服务器的受限本地文件（权限 600），用于调用云鲸官方云端 API 与 MQTT 控制 J3 等机型，绝不写入日志或前端明文返回。
+          </div>
+          <div class="field">
+            <label for="vacPhone">云鲸 App 手机号</label>
+            <input id="vacPhone" type="text" autocomplete="off" placeholder="11 位中国大陆手机号" />
+          </div>
+          <div class="field">
+            <label for="vacPass">云鲸 App 登录密码</label>
+            <input id="vacPass" type="password" autocomplete="new-password" placeholder="已绑定时留空则保留原密码" />
+          </div>
+          <div id="vacBindMsg" class="muted xs mb-10"></div>
+          <button class="btn primary" id="vacBindBtn" onclick="saveNarwalConfig()">绑定并同步云鲸设备</button>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>🧰 耗材剩余寿命</h3>
+            <button class="btn ghost sm" onclick="refreshVacuumLive(true)">刷新耗材</button>
+          </div>
+          <div id="vacConsumablesBox" class="stack-list">
+            <p class="muted sm">绑定设备后点击「刷新实时状态」查看拖布、边刷、滚刷与滤网余量。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
   </main>
 </div>
 

@@ -13,12 +13,15 @@ const state = {
   tvDevices: [],
   tvBoxConfig: null,
   memory: null,
+  narwal: null,
+  selectedVacRooms: new Set(),
 };
 
 const PAGE_META = {
   overview: ["全屋总览", "实时设备心跳、云端片源健康与语音大脑状态"],
   sourcehub: ["云端片源池", "上游种子自动爬取、四级测活自愈、4K/1080P 优选与去广告"],
   tv: ["客厅电视遥控", "聚合搜片起播、自由推流、物理遥控与私有片库"],
+  vacuum: ["云鲸扫地机", "云鲸 J3 云端直连控制、实时电量、房间分区清扫与小爱语音联动"],
   brain: ["大脑与家庭记忆", "实时语音人格提示词、模型密钥与每位家人的独立成长记忆"],
   voice: ["声纹与对话记录", "离线家庭成员声纹管理与语音对话回放"],
   music: ["本地曲库", "本地音频故事曲库检索与连播状态"],
@@ -35,6 +38,8 @@ const AUDIT_ACTION_LABELS = {
   credentials_update: "修改账号/密码",
   revoke_other_sessions: "下线其他设备",
   clear_chats: "清空对话记录",
+  narwal_bind: "绑定云鲸扫地机",
+  narwal_unbind: "解绑云鲸扫地机",
 };
 
 function esc(s) {
@@ -148,6 +153,7 @@ async function loadCurrentPage() {
     if (state.page === "overview") await loadOverview();
     else if (state.page === "sourcehub") await loadSourceHub();
     else if (state.page === "tv") await loadTvPage();
+    else if (state.page === "vacuum") await loadVacuumPage();
     else if (state.page === "brain") await loadBrainAndMemory();
     else if (state.page === "voice") await loadVoicePage();
     else if (state.page === "music") await loadMusicPage();
@@ -218,6 +224,32 @@ async function loadOverview() {
     tvBadge.className = "pill down";
     tvBadge.textContent = "离线";
     tvBody.innerHTML = `<p class="muted sm">当前未检测到客厅电视盒子在线，请确认盒子已通电联网。</p>`;
+  }
+
+  const nw = data.narwal || {};
+  const vacBadge = document.getElementById("ovVacBadge");
+  const vacBody = document.getElementById("ovVacBody");
+  if (vacBadge && vacBody) {
+    if (nw.configured && nw.has_device) {
+      const lst = nw.last_status || {};
+      const bat = lst.battery != null ? `电量 ${lst.battery}%` : "已绑定";
+      vacBadge.className = "pill ok";
+      vacBadge.textContent = `${nw.robot_name || nw.model_label} · ${bat}`;
+      const rNames = (nw.rooms || []).map((r) => r.name).filter(Boolean);
+      vacBody.innerHTML = `
+        <div class="list-row">
+          <div>
+            <div style="font-weight:600">${esc(lst.state_text || "云端已就绪（点击刷新可唤醒读取实时电量）")}</div>
+            <div class="muted xs mt-10">型号 ${esc(nw.model_label || "-")} · 固件 ${esc(nw.firmware_version || "-")} · 房间：${esc(rNames.join("、") || "暂未同步")}</div>
+          </div>
+          <span class="pill accent">小爱语音已接通</span>
+        </div>
+      `;
+    } else {
+      vacBadge.className = "pill";
+      vacBadge.textContent = "未绑定";
+      vacBody.innerHTML = `<p class="muted sm">尚未绑定云鲸扫地机，点击下方「绑定 / 分区清扫」登录云鲸 App 账号即可用小爱语音与网页控制。</p>`;
+    }
   }
 
   const spkEl = document.getElementById("ovSpeakerList");
@@ -891,6 +923,168 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
     btn.disabled = false;
   }
 });
+
+/* ==================== 8. 云鲸扫地机器人 ==================== */
+function renderVacuumView(cfg, liveStatus = null) {
+  state.narwal = cfg || {};
+  const st = liveStatus || cfg.last_status || {};
+  const titleEl = document.getElementById("vacTitle");
+  const metaEl = document.getElementById("vacMeta");
+  const badgeEl = document.getElementById("vacStateBadge");
+  const statusBox = document.getElementById("vacStatusBox");
+  const unbindBtn = document.getElementById("vacUnbindBtn");
+  const roomGrid = document.getElementById("vacRoomGrid");
+  const consBox = document.getElementById("vacConsumablesBox");
+
+  if (!cfg || !cfg.configured) {
+    titleEl.textContent = "🤖 云鲸扫地机器人";
+    metaEl.textContent = "尚未绑定云鲸 App 账号";
+    badgeEl.className = "pill";
+    badgeEl.textContent = "未绑定";
+    unbindBtn.style.display = "none";
+    statusBox.innerHTML = `<p class="muted sm">请在下方输入云鲸 App 手机号和密码完成绑定，支持云鲸 J3（Freo / YJCC012）及后续机型。</p>`;
+    roomGrid.innerHTML = `<span class="muted sm">绑定设备并同步地图后，这里会显示你家的全部房间按钮。</span>`;
+    return;
+  }
+
+  titleEl.textContent = `🤖 ${cfg.robot_name || cfg.model_label || "云鲸扫地机"}`;
+  metaEl.textContent = `账号 ${cfg.phone_masked || "-"} · 型号 ${cfg.model_label || cfg.product_id || "-"} · 固件 ${cfg.firmware_version || "-"}`;
+  unbindBtn.style.display = "inline-flex";
+  badgeEl.className = "pill ok";
+  badgeEl.textContent = st.battery != null ? `${st.state_text || "在线"} · ${st.battery}%` : (st.state_text || "已绑定");
+
+  const dockText = st.docked === true ? "在基站内" : (st.docked === false ? "在基站外" : "未知");
+  const noteHtml = st.mqtt_note ? `<div class="muted xs mt-10">提示：${esc(st.mqtt_note)}</div>` : "";
+  statusBox.innerHTML = `
+    <div class="list-row">
+      <div>
+        <div style="font-weight:600;font-size:15px">${esc(st.state_text || "已绑定，点击右上角「刷新实时状态」读取实时电量")}</div>
+        <div class="muted xs mt-10">实时电量：${st.battery != null ? `${st.battery}%` : "待刷新"} · 基站位置：${dockText} · 地图 ID：${cfg.map_id || 1}</div>
+        ${noteHtml}
+      </div>
+      <span class="pill accent">语音口令：让云鲸扫地 / 去扫客厅 / 回基站</span>
+    </div>
+  `;
+
+  const rooms = cfg.rooms || [];
+  if (rooms.length === 0) {
+    roomGrid.innerHTML = `<span class="muted sm">暂未获取到房间列表，请点击右上角「同步房间地图」。</span>`;
+  } else {
+    roomGrid.innerHTML = rooms.map((r) => {
+      const sel = state.selectedVacRooms.has(r.name);
+      return `<button class="btn ${sel ? "primary" : "ghost"} sm" onclick="toggleVacuumRoom('${esc(r.name)}')">${sel ? "✓ " : ""}${esc(r.name)}</button>`;
+    }).join("");
+  }
+
+  if (Array.isArray(st.consumables) && st.consumables.length > 0) {
+    consBox.innerHTML = st.consumables.map((c) => `
+      <div class="list-row">
+        <div>
+          <div style="font-weight:600">${esc(c.name)}</div>
+          <div class="muted xs">${c.remaining_hours ? `预计剩余约 ${c.remaining_hours} 小时` : (esc(c.subtitle) || "")}</div>
+        </div>
+        <span class="pill ${c.remaining_percent <= 15 ? "down" : "ok"}">${c.remaining_percent}%</span>
+      </div>
+    `).join("");
+  }
+}
+
+function toggleVacuumRoom(name) {
+  if (state.selectedVacRooms.has(name)) state.selectedVacRooms.delete(name);
+  else state.selectedVacRooms.add(name);
+  renderVacuumView(state.narwal);
+}
+
+async function loadVacuumPage() {
+  const cfg = await api("/api/narwal/config");
+  if (!cfg.ok) return;
+  renderVacuumView(cfg);
+  if (cfg.configured) {
+    refreshVacuumLive(true);
+  }
+}
+
+async function refreshVacuumLive(includeConsumables = true) {
+  try {
+    const res = await api(`/api/narwal/status?consumables=${includeConsumables ? "1" : "0"}`);
+    if (res.ok) {
+      renderVacuumView(res, res.status || null);
+      toast("云鲸实时状态已更新");
+    } else if (res.message) {
+      toast(res.message);
+    }
+  } catch (err) {
+    toast("刷新状态失败：" + err.message);
+  }
+}
+
+async function saveNarwalConfig() {
+  const phone = document.getElementById("vacPhone").value.trim();
+  const password = document.getElementById("vacPass").value;
+  const msgEl = document.getElementById("vacBindMsg");
+  const btn = document.getElementById("vacBindBtn");
+  if (!phone) {
+    msgEl.textContent = "请先填写云鲸 App 注册手机号";
+    return;
+  }
+  btn.disabled = true;
+  msgEl.textContent = "正在登录云鲸云端并发现机器人，请稍候...";
+  try {
+    const res = await api("/api/narwal/config", {
+      method: "PUT",
+      body: { phone, password, area_code: "86", country_code: "CN" },
+    });
+    if (!res.ok) {
+      msgEl.textContent = res.message || "绑定失败";
+      toast(res.message || "绑定失败");
+      return;
+    }
+    document.getElementById("vacPass").value = "";
+    msgEl.textContent = res.message || "绑定成功";
+    toast(res.message || "绑定成功");
+    renderVacuumView(res, res.last_status || null);
+  } catch (err) {
+    msgEl.textContent = "绑定异常：" + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function clearNarwalConfig() {
+  if (!confirm("确认解除云鲸扫地机账号绑定吗？")) return;
+  const res = await api("/api/narwal/config", { method: "DELETE" });
+  if (res.ok) {
+    state.selectedVacRooms.clear();
+    toast(res.message || "已解绑");
+    renderVacuumView(res);
+  }
+}
+
+async function runVacuumAction(action, extra = {}) {
+  try {
+    toast("正在发送云鲸指令...");
+    const res = await api("/api/narwal/action", {
+      method: "POST",
+      body: Object.assign({ action }, extra),
+    });
+    toast(res.message || (res.ok ? "执行成功" : "执行失败"));
+    if (res.ok && action === "refresh_rooms") {
+      await loadVacuumPage();
+    }
+  } catch (err) {
+    toast("执行失败：" + err.message);
+  }
+}
+
+async function startSelectedRoomsClean() {
+  const rooms = Array.from(state.selectedVacRooms);
+  if (rooms.length === 0) {
+    toast("请先点击选择至少一个房间");
+    return;
+  }
+  const mode = document.getElementById("vacRoomMode").value || "smart";
+  await runVacuumAction("start_clean", { rooms, mode });
+}
 
 document.getElementById("logoutBtn").addEventListener("click", async () => {
   try { await api("/api/auth/logout", { method: "POST" }); } catch (_) {}

@@ -19,6 +19,7 @@ import db as hc_db
 from greetings import REALTIME_MODEL
 from memory import family_memory
 from music import list_local_music, load_last_music_plan
+from narwal import NarwalError, narwal_hub
 from runtime_state import speaker_registry
 from security import (
     SECURITY_HEADERS,
@@ -485,6 +486,7 @@ async def _handle_overview(request: web.Request) -> web.Response:
         "speakers": merged_speakers,
         "tv_devices": tv_devices,
         "tv_hub": tv_hub_info,
+        "narwal": narwal_hub.public_config(),
     })
 
 
@@ -680,6 +682,121 @@ async def _handle_music_list(request: web.Request) -> web.Response:
     })
 
 
+# -------------------- Narwal (云鲸扫地机器人) --------------------
+
+
+async def _handle_narwal_get(request: web.Request) -> web.Response:
+    auth = await _require_auth(request, allow_service_token=True)
+    if not auth:
+        return _unauth()
+    return web.json_response({"ok": True, **narwal_hub.public_config()})
+
+
+async def _handle_narwal_put(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "message": "无效的 JSON 请求"}, status=400)
+    phone = str(body.get("phone") or "").strip()
+    password = str(body.get("password") or "")
+    area_code = str(body.get("area_code") or "86").strip() or "86"
+    country_code = str(body.get("country_code") or "CN").strip().upper() or "CN"
+    device_id = str(body.get("device_id") or "").strip()
+    ip = _client_ip(request)
+    ua = _client_ua(request)
+    try:
+        info = await narwal_hub.configure_and_bind(
+            phone=phone,
+            password=password,
+            area_code=area_code,
+            country_code=country_code,
+            device_id=device_id,
+        )
+        await asyncio.to_thread(
+            hc_db.record_audit_log,
+            "narwal_bind",
+            username=auth["username"],
+            client_ip=ip,
+            user_agent=ua,
+            ok=True,
+            detail=f"绑定云鲸设备 {info.get('robot_name') or info.get('product_id')}",
+        )
+        return web.json_response({"ok": True, "message": f"已成功绑定 {info.get('robot_name') or '云鲸扫地机'}{info.get('sync_note') or ''}", **info})
+    except NarwalError as e:
+        return web.json_response({"ok": False, "message": str(e)}, status=400)
+    except Exception as e:
+        log.warning("Narwal bind failed: %s", e)
+        return web.json_response({"ok": False, "message": f"绑定失败：{e}"}, status=500)
+
+
+async def _handle_narwal_delete(request: web.Request) -> web.Response:
+    auth = await _require_auth(request)
+    if not auth:
+        return _unauth()
+    narwal_hub.clear_config()
+    await asyncio.to_thread(
+        hc_db.record_audit_log,
+        "narwal_unbind",
+        username=auth["username"],
+        client_ip=_client_ip(request),
+        user_agent=_client_ua(request),
+        ok=True,
+        detail="已解除云鲸账号绑定",
+    )
+    return web.json_response({"ok": True, "message": "已解除云鲸扫地机绑定", **narwal_hub.public_config()})
+
+
+async def _handle_narwal_status(request: web.Request) -> web.Response:
+    auth = await _require_auth(request, allow_service_token=True)
+    if not auth:
+        return _unauth()
+    if not narwal_hub.is_configured:
+        return web.json_response({"ok": True, "configured": False, **narwal_hub.public_config()})
+    inc_cons = request.query.get("consumables", "0") in ("1", "true", "yes")
+    try:
+        st = await narwal_hub.get_status(include_consumables=inc_cons)
+        return web.json_response({"ok": True, "status": st, **narwal_hub.public_config()})
+    except NarwalError as e:
+        return web.json_response({"ok": False, "message": str(e), **narwal_hub.public_config()}, status=400)
+    except Exception as e:
+        return web.json_response({"ok": False, "message": f"获取状态失败：{e}"}, status=500)
+
+
+async def _handle_narwal_action(request: web.Request) -> web.Response:
+    auth = await _require_auth(request, allow_service_token=True)
+    if not auth:
+        return _unauth()
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "message": "无效的 JSON 请求"}, status=400)
+    action = str(body.get("action") or "status").strip()
+    raw_rooms = body.get("rooms")
+    rooms = [str(r).strip() for r in raw_rooms if str(r).strip()] if isinstance(raw_rooms, list) else None
+    mode = str(body.get("mode") or "smart").strip()
+    suction = str(body.get("suction") or "normal").strip()
+    humidity = str(body.get("humidity") or "normal").strip()
+    cycles = int(body.get("cycles") or 1)
+    try:
+        res = await narwal_hub.execute_action(
+            action,
+            rooms=rooms,
+            mode=mode,
+            suction=suction,
+            humidity=humidity,
+            cycles=cycles,
+        )
+        return web.json_response(res)
+    except NarwalError as e:
+        return web.json_response({"ok": False, "message": str(e)}, status=400)
+    except Exception as e:
+        log.warning("Narwal action %s failed: %s", action, e)
+        return web.json_response({"ok": False, "message": f"执行失败：{e}"}, status=500)
+
+
 # -------------------- TVBox Legacy-Compatible RPC Routes --------------------
 
 
@@ -828,6 +945,13 @@ async def start_console_server(host: str = "0.0.0.0", port: int = CONSOLE_PORT) 
     # 电视远控 API（兼容旧路径）
     app.router.add_get("/tv/api/devices", _handle_tv_devices)
     app.router.add_post("/tv/api/rpc", _handle_tv_rpc)
+
+    # 云鲸扫地机器人 API
+    app.router.add_get("/api/narwal/config", _handle_narwal_get)
+    app.router.add_put("/api/narwal/config", _handle_narwal_put)
+    app.router.add_delete("/api/narwal/config", _handle_narwal_delete)
+    app.router.add_get("/api/narwal/status", _handle_narwal_status)
+    app.router.add_post("/api/narwal/action", _handle_narwal_action)
 
     # 透传代理 tv-source-hub 管理接口
     app.router.add_route("*", "/api/tv-hub/{tail:.*}", _handle_tv_hub_proxy)
