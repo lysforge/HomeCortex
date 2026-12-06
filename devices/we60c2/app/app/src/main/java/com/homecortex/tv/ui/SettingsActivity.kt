@@ -83,7 +83,7 @@ class SettingsActivity : AppCompatActivity() {
         items.forEachIndexed { idx, (title, onClick) ->
             val row = TextView(this).apply {
                 text = title
-                setTextColor(Color.WHITE)
+                setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(d(24), d(18), d(24), d(18))

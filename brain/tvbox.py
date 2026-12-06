@@ -18,6 +18,7 @@ log = logging.getLogger("realtime.tvbox")
 
 TVBOX_LOCAL_URL = os.environ.get("TVBOX_LOCAL_URL", "").strip().rstrip("/")
 TVBOX_RPC_TIMEOUT = float(os.environ.get("TVBOX_RPC_TIMEOUT", "18.0"))
+TVBOX_HEARTBEAT_TTL = float(os.environ.get("TVBOX_HEARTBEAT_TTL", "50.0"))
 
 
 @dataclass
@@ -79,7 +80,24 @@ class TvBoxHub:
     def __init__(self) -> None:
         self._sessions: dict[str, TvBoxSession] = {}
 
+    def _evict_stale(self) -> None:
+        now = time.time()
+        stale_ids = [
+            did for did, s in self._sessions.items()
+            if (now - s.last_seen) > TVBOX_HEARTBEAT_TTL
+        ]
+        for did in stale_ids:
+            s = self._sessions.pop(did, None)
+            if s is not None:
+                log.warning("Evicting stale TVBox session %s (%s), last_seen %.0fs ago", s.name, did, now - s.last_seen)
+                s.fail_all_pending("电视盒子心跳超时，已离线")
+                try:
+                    asyncio.create_task(s.ws.close())
+                except Exception:
+                    pass
+
     def list_online(self) -> list[dict[str, Any]]:
+        self._evict_stale()
         out = []
         for s in self._sessions.values():
             out.append({
@@ -94,6 +112,7 @@ class TvBoxHub:
         return out
 
     def get_session(self, device_name: str = "") -> Optional[TvBoxSession]:
+        self._evict_stale()
         if not self._sessions:
             return None
         q = (device_name or "").strip().lower()
@@ -104,19 +123,42 @@ class TvBoxHub:
         # Default to most recently active TV box
         return max(self._sessions.values(), key=lambda s: s.last_seen)
 
+    async def check_online(self, device_name: str = "") -> tuple[bool, Optional[TvBoxSession]]:
+        """Actively verify the TV box WebSocket is alive (pings if quiet > 12s)."""
+        session = self.get_session(device_name)
+        if session is None:
+            return (False, None)
+        if (time.time() - session.last_seen) > 12.0:
+            try:
+                pong_waiter = await session.ws.ping()
+                await asyncio.wait_for(pong_waiter, timeout=2.0)
+                session.last_seen = time.time()
+            except Exception as e:
+                log.warning("TVBox ping failed (%s): %s — marking offline", session.device_id, e)
+                if self._sessions.get(session.device_id) is session:
+                    self._sessions.pop(session.device_id, None)
+                session.fail_all_pending("电视盒子已离线")
+                try:
+                    await session.ws.close()
+                except Exception:
+                    pass
+                return (False, None)
+        return (True, session)
+
     def prompt_summary(self) -> str:
+        self._evict_stale()
         if not self._sessions:
             if TVBOX_LOCAL_URL:
                 return f"本地局域网电视盒子已配置（{TVBOX_LOCAL_URL}）"
-            return ""
+            return "当前离线（未开机或未联网）。如果用户要操作电视或问电视是否在线，请直接友好提示「客厅电视目前不在线，可能还没开机或者网络断开了」，绝不要假装已操作，也不要擅自在音箱放歌代替。"
         items = []
         for s in self._sessions.values():
             st = s.state or {}
             mode = st.get("mode") or "home"
             title = st.get("title") or st.get("channel") or ""
-            status_str = f"正在播放「{title}」" if title and st.get("playing") else f"状态:{mode}"
-            items.append(f"{s.name}({s.device_id}, {status_str})")
-        return "、".join(items)
+            status_str = f"正在播放「{title}」" if title and st.get("playing") else f"在线待机({mode})"
+            items.append(f"{s.name}({status_str})")
+        return "在线：" + "、".join(items)
 
     async def handle_ws(
         self,
@@ -223,8 +265,8 @@ class TvBoxHub:
         device_name: str = "",
         speaker: str = "",
     ) -> dict[str, Any]:
-        session = self.get_session(device_name)
-        if session is not None:
+        online, session = await self.check_online(device_name)
+        if online and session is not None:
             return await session.call_rpc(cmd, params, speaker=speaker)
 
         if TVBOX_LOCAL_URL:
@@ -236,13 +278,14 @@ class TvBoxHub:
                     )
                     if resp.status_code == 200:
                         return resp.json()
-                    return {"ok": False, "message": f"本地电视盒子接口返回 HTTP {resp.status_code}"}
+                    return {"ok": False, "offline": True, "message": f"本地电视盒子接口返回 HTTP {resp.status_code}"}
             except Exception as e:
-                return {"ok": False, "message": f"无法连接本地电视盒子（{TVBOX_LOCAL_URL}）：{e}"}
+                return {"ok": False, "offline": True, "message": f"客厅电视目前不在线，无法连接（{e}）。"}
 
         return {
             "ok": False,
-            "message": "当前没有电视盒子在线，请先确认客厅电视盒子已开机并连上 HomeCortex 云端大脑。",
+            "offline": True,
+            "message": "客厅电视目前不在线，可能还没开机或者网络断开了，请先打开电视盒子再试试。",
         }
 
 

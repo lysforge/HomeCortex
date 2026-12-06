@@ -54,15 +54,25 @@ class ConfigStore(private val context: Context) {
     }
 
     fun upsertHistory(item: PlayHistoryItem) = synchronized(lock) {
-        val list = loadHistory().filterNot { it.key == item.key }.toMutableList()
+        val list = loadHistory().filterNot { existing ->
+            existing.key == item.key ||
+                (item.mode == "vod" && existing.mode == "vod" && existing.title.equals(item.title, ignoreCase = true))
+        }.toMutableList()
         list.add(0, item.copy(updatedAt = System.currentTimeMillis()))
-        val trimmed = list.take(60)
+        val trimmed = list.take(40)
         val arr = JSONArray()
         trimmed.forEach { arr.put(it.toJson()) }
         historyFile.writeText(arr.toString(2), Charsets.UTF_8)
     }
 
-    fun findHistory(key: String): PlayHistoryItem? = loadHistory().firstOrNull { it.key == key }
+    fun findHistory(key: String, title: String = ""): PlayHistoryItem? {
+        val all = loadHistory()
+        all.firstOrNull { it.key == key }?.let { return it }
+        if (title.isNotBlank()) {
+            all.firstOrNull { it.mode == "vod" && it.title.equals(title, ignoreCase = true) }?.let { return it }
+        }
+        return null
+    }
 
     companion object {
         fun getLocalIpAddress(): String {

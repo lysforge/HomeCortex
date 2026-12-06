@@ -90,10 +90,14 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
     private var currentVideoWidth: Int = 0
     private var currentVideoHeight: Int = 0
     private var resizeModeIndex: Int = 0 // 0=原始比例(FIT), 1=全屏拉伸(FILL), 2=等比铺满(ZOOM)
+    private var autoPlayNext: Boolean = true
+    private var nearEndTicks: Int = 0
+    private var autoNextDispatchedForEp: Int = -1
 
     companion object {
         private const val PREFS_PLAYER = "hc_player_prefs"
         private const val KEY_RESIZE_MODE = "resize_mode_idx"
+        private const val KEY_AUTO_PLAY_NEXT = "auto_play_next"
     }
 
     private var currentMode: String = "url"
@@ -118,7 +122,13 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
     private val hideDrawerRunnable = Runnable { closeAllDrawers() }
     private val vodStallWatchdog = Runnable {
         if (currentMode == "vod" && exoPlayer?.playbackState == Player.STATE_BUFFERING) {
-            tryFailoverVodLine("线路缓冲缓慢")
+            val pos = exoPlayer?.currentPosition ?: 0L
+            val dur = exoPlayer?.duration ?: 0L
+            if (autoPlayNext && dur > 30_000L && pos >= dur - 6_000L && episodeIndex + 1 < vodEpisodes.size) {
+                triggerAutoNextEpisode("本集已到片尾")
+            } else {
+                tryFailoverVodLine("线路缓冲缓慢")
+            }
         }
     }
     private val liveStallWatchdog = Runnable {
@@ -133,9 +143,28 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         }
     }
 
+    private var stateTickCount: Int = 0
     private val stateTicker = object : Runnable {
         override fun run() {
             syncPlaybackState()
+            stateTickCount++
+            val p = exoPlayer
+            if (currentMode == "vod" && p != null && p.playWhenReady) {
+                if (stateTickCount % 10 == 0) {
+                    saveCurrentProgress()
+                }
+                // Guard against RK3229 HLS decoders stalling at the final second without firing STATE_ENDED
+                val pos = p.currentPosition
+                val dur = p.duration
+                if (autoPlayNext && dur > 30_000L && pos >= dur - 1_200L && episodeIndex + 1 < vodEpisodes.size) {
+                    nearEndTicks++
+                    if (nearEndTicks >= 2) {
+                        triggerAutoNextEpisode("本集已播完")
+                    }
+                } else {
+                    nearEndTicks = 0
+                }
+            }
             handler.postDelayed(this, 1500)
         }
     }
@@ -143,9 +172,9 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        resizeModeIndex = getSharedPreferences(PREFS_PLAYER, MODE_PRIVATE)
-            .getInt(KEY_RESIZE_MODE, 0)
-            .coerceIn(0, 2)
+        val prefs = getSharedPreferences(PREFS_PLAYER, MODE_PRIVATE)
+        resizeModeIndex = prefs.getInt(KEY_RESIZE_MODE, 0).coerceIn(0, 2)
+        autoPlayNext = prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true)
         setContentView(buildLayout())
         initPlayer()
         PlayerBus.activePlayer = this
@@ -403,7 +432,7 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             })
             settingsQualityTv = TextView(this@PlayerActivity).apply {
                 text = "当前画质：检测中..."
-                setTextColor(TvUiKit.COLOR_GOLD)
+                setTextColor(Color.parseColor("#60A5FA"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(d(6), 0, d(6), d(14))
@@ -440,13 +469,15 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             .setBufferDurationsMs(15_000, 50_000, 1_500, 2_500)
             .build()
 
-        // 显式锁定最高可用画质/4K 轨道（不超过硬件解码器能力上限，避免自适应起播误选低清档位）
+        // 优先高画质轨道，同时必须允许超过 RK3229 厂商旧版 media_codecs.xml 误报上限
+        // （we60c2 Android 7.1.2 会把 720p/1080p H.264 High Profile 标记为 NoSupport，若设 false 会导致黑屏只有声音！）
         val trackSelector = DefaultTrackSelector(this).apply {
             setParameters(
                 buildUponParameters()
                     .setForceHighestSupportedBitrate(true)
                     .setMaxVideoSize(3840, 2160)
-                    .setExceedRendererCapabilitiesIfNecessary(false)
+                    .setExceedRendererCapabilitiesIfNecessary(true)
+                    .setExceedVideoConstraintsIfNecessary(true)
             )
         }
 
@@ -503,8 +534,10 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                                 handler.removeCallbacks(liveStallWatchdog)
                                 handler.removeCallbacks(vodStallWatchdog)
                                 loadingBox.visibility = View.GONE
-                                if (currentMode == "vod" && episodeIndex + 1 < vodEpisodes.size) {
-                                    switchEpisode(1)
+                                if (currentMode == "vod" && autoPlayNext && episodeIndex + 1 < vodEpisodes.size) {
+                                    triggerAutoNextEpisode("本集已播完")
+                                } else {
+                                    saveCurrentProgress()
                                 }
                             }
                             Player.STATE_IDLE -> {
@@ -529,6 +562,12 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                                 return
                             }
                         } else if (currentMode == "vod") {
+                            val pos = exoPlayer?.currentPosition ?: 0L
+                            val dur = exoPlayer?.duration ?: 0L
+                            if (autoPlayNext && dur > 30_000L && pos >= dur - 6_000L && episodeIndex + 1 < vodEpisodes.size) {
+                                triggerAutoNextEpisode("本集已近片尾")
+                                return
+                            }
                             if (tryFailoverVodLine("当前线路异常")) {
                                 return
                             }
@@ -565,6 +604,44 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             else -> req.url
         }
         playMediaUrl(targetUrl, req.headers, req.startPositionMs)
+        // Persist initial episode entry immediately so even quick exits remember the episode & full episode list
+        if (currentMode == "vod" && vodItem != null && vodEpisodes.isNotEmpty()) {
+            val ep = vodEpisodes[episodeIndex]
+            PlayerBus.saveVodHistory(
+                item = vodItem!!,
+                episodeIndex = episodeIndex,
+                episodeName = ep.name,
+                url = ep.url,
+                posMs = req.startPositionMs,
+                durMs = 0L,
+                lineKey = vodLineKeys.getOrNull(vodLineIndex).orEmpty()
+            )
+        } else if (currentMode == "vod" && vodEpisodes.isEmpty() && currentTitle.isNotBlank()) {
+            // Hydrate episodes in background for legacy history entries saved without vodItemJson
+            Thread {
+                try {
+                    val found = kotlinx.coroutines.runBlocking {
+                        HomeCortexApp.instance.vodManager.searchFastForVoice(currentTitle)
+                    }.firstOrNull { it.allEpisodes().isNotEmpty() }
+                    if (found != null) {
+                        val eps = found.allEpisodes()
+                        val matchedIdx = eps.indexOfFirst { it.url == currentUrl }.takeIf { it >= 0 } ?: episodeIndex.coerceIn(0, eps.lastIndex)
+                        handler.post {
+                            if (currentMode == "vod" && vodItem == null) {
+                                vodItem = found
+                                vodEpisodes = eps
+                                episodeIndex = matchedIdx
+                                vodLineKeys = found.playGroups.entries.filter { it.value.isNotEmpty() }.map { it.key }
+                                vodLineIndex = 0
+                                saveCurrentProgress()
+                                syncPlaybackState()
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
         if (req.voiceBanner.isNotBlank()) {
             showVoiceToast(req.voiceBanner)
         }
@@ -598,6 +675,8 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         currentUrl = url
         currentVideoWidth = 0
         currentVideoHeight = 0
+        nearEndTicks = 0
+        autoNextDispatchedForEp = -1
         loadingLabel.text = if (currentMode == "live") "正在切换：$currentTitle" else "缓冲中..."
         loadingBox.visibility = View.VISIBLE
 
@@ -790,7 +869,7 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         fun addSectionHeader(title: String, topMarginDp: Int) {
             settingsContentBox.addView(TextView(this).apply {
                 text = title
-                setTextColor(TvUiKit.COLOR_TEXT_MUTED)
+                setTextColor(Color.parseColor("#94A3B8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(d(8), d(topMarginDp), d(8), d(6))
@@ -831,8 +910,36 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             return tv
         }
 
+        // 0. 剧集选集快捷入口（点播多集时置顶显示，按菜单键也能直接选集！）
+        if (currentMode == "vod" && vodEpisodes.size > 1) {
+            val curEpName = vodEpisodes.getOrNull(episodeIndex)?.name.orEmpty()
+            addSectionHeader("剧集选择（共 ${vodEpisodes.size} 集）", 2)
+            val epRow = addOptionRow("打开选集列表 · 当前 $curEpName", active = true) {
+                closeAllDrawers()
+                openVodDrawer()
+            }
+            firstFocusView = epRow
+            if (episodeIndex + 1 < vodEpisodes.size) {
+                addOptionRow("下一集 · ${vodEpisodes[episodeIndex + 1].name}", active = false) {
+                    closeAllDrawers()
+                    switchEpisode(1)
+                }
+            }
+            addOptionRow(
+                "自动连播下一集：${if (autoPlayNext) "已开启" else "已关闭"}",
+                active = autoPlayNext
+            ) {
+                autoPlayNext = !autoPlayNext
+                getSharedPreferences(PREFS_PLAYER, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_AUTO_PLAY_NEXT, autoPlayNext)
+                    .apply()
+                showVoiceToast(if (autoPlayNext) "已开启自动连播下一集" else "已关闭自动连播（本集播完后停止）")
+                populateSettingsDrawer(focusFirst = false)
+            }
+        }
+
         // 1. 画面比例（解决 4:3 老片/标清台左右黑边）
-        addSectionHeader("画面比例（消除左右黑边）", 2)
+        addSectionHeader("画面比例（消除左右黑边）", if (currentMode == "vod" && vodEpisodes.size > 1) 12 else 2)
         for (i in 0..2) {
             val row = addOptionRow(resizeModeLabel(i), active = (i == resizeModeIndex)) {
                 applyResizeMode(i, showToast = true)
@@ -997,8 +1104,9 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                 if (hasFocus) resetDrawerAutoHide()
             }
             holder.tv.setOnClickListener {
-                saveCurrentProgress()
                 episodeIndex = position
+                vodFailoverAttempts = 0
+                persistVodEpisodeStart(position)
                 playMediaUrl(ep.url, currentHeaders, 0L)
                 closeAllDrawers()
                 showOsd()
@@ -1012,14 +1120,14 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             cornerRadius = d(10).toFloat()
             when {
                 focused -> setColor(Color.WHITE)
-                active -> setColor(TvUiKit.COLOR_GOLD_SOFT)
+                active -> setColor(Color.parseColor("#2E60A5FA"))
                 else -> setColor(Color.TRANSPARENT)
             }
         }
         tv.setTextColor(
             when {
                 focused -> Color.parseColor("#0B0D12")
-                active -> TvUiKit.COLOR_GOLD
+                active -> Color.parseColor("#60A5FA")
                 else -> Color.parseColor("#E2E8F0")
             }
         )
@@ -1062,15 +1170,41 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         showOsd()
     }
 
+    private fun triggerAutoNextEpisode(reason: String) {
+        if (currentMode != "vod" || !autoPlayNext || episodeIndex + 1 >= vodEpisodes.size) return
+        if (autoNextDispatchedForEp == episodeIndex) return
+        autoNextDispatchedForEp = episodeIndex
+        val nextEp = vodEpisodes[episodeIndex + 1]
+        showVoiceToast("${reason}，自动连播下一集：${nextEp.name}")
+        handler.post {
+            switchEpisode(1)
+        }
+    }
+
+    private fun persistVodEpisodeStart(epIdx: Int) {
+        val item = vodItem ?: return
+        val ep = vodEpisodes.getOrNull(epIdx) ?: return
+        PlayerBus.saveVodHistory(
+            item = item,
+            episodeIndex = epIdx,
+            episodeName = ep.name,
+            url = ep.url,
+            posMs = 0L,
+            durMs = 0L,
+            lineKey = vodLineKeys.getOrNull(vodLineIndex).orEmpty()
+        )
+    }
+
     override fun switchEpisode(delta: Int): String? {
         if (currentMode != "vod" || vodEpisodes.isEmpty()) return null
         val nextIdx = episodeIndex + delta
         if (nextIdx !in vodEpisodes.indices) return null
-        saveCurrentProgress()
         episodeIndex = nextIdx
+        vodFailoverAttempts = 0
         val ep = vodEpisodes[episodeIndex]
+        persistVodEpisodeStart(episodeIndex)
         playMediaUrl(ep.url, currentHeaders, 0L)
-        showVoiceToast("已切换：${currentTitle} ${ep.name}")
+        showVoiceToast("正在播放：${currentTitle} ${ep.name}")
         showOsd()
         return "已切换到《$currentTitle》${ep.name}。"
     }
@@ -1172,30 +1306,66 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
     }
 
     private fun saveCurrentProgress() {
-        val item = vodItem ?: return
-        val ep = vodEpisodes.getOrNull(episodeIndex) ?: return
-        val pos = exoPlayer?.currentPosition ?: 0L
-        val dur = exoPlayer?.duration ?: 0L
-        if (pos > 3000L) {
-            PlayerBus.saveVodHistory(item, episodeIndex, ep.name, ep.url, pos, dur)
+        val pos = (exoPlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
+        val dur = (exoPlayer?.duration ?: 0L).coerceAtLeast(0L)
+        val item = vodItem
+        val ep = vodEpisodes.getOrNull(episodeIndex)
+        if (item != null && ep != null) {
+            if (pos > 1000L || episodeIndex > 0) {
+                PlayerBus.saveVodHistory(
+                    item = item,
+                    episodeIndex = episodeIndex,
+                    episodeName = ep.name,
+                    url = ep.url,
+                    posMs = pos,
+                    durMs = dur,
+                    lineKey = vodLineKeys.getOrNull(vodLineIndex).orEmpty()
+                )
+            }
+        } else if (currentMode == "vod" && currentTitle.isNotBlank() && currentUrl.isNotBlank() && pos > 1000L) {
+            val prev = HomeCortexApp.instance.configStore.findHistory("vod:$currentTitle", currentTitle)
+            HomeCortexApp.instance.configStore.upsertHistory(
+                PlayHistoryItem(
+                    key = prev?.key ?: "vod:$currentTitle",
+                    mode = "vod",
+                    title = currentTitle,
+                    episodeName = prev?.episodeName.orEmpty(),
+                    episodeIndex = prev?.episodeIndex ?: episodeIndex,
+                    url = currentUrl,
+                    positionMs = pos,
+                    durationMs = dur,
+                    lineKey = prev?.lineKey.orEmpty(),
+                    vodItemJson = prev?.vodItemJson.orEmpty()
+                )
+            )
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (isDrawerOpen()) {
+                    closeAllDrawers()
+                } else {
+                    stopPlayback()
+                }
+            }
+            return true
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
             val code = event.keyCode
             if (isDrawerOpen()) {
                 resetDrawerAutoHide()
-                if (code == KeyEvent.KEYCODE_BACK) {
-                    closeAllDrawers()
-                    return true
-                }
                 if (settingsDrawer.visibility == View.VISIBLE) {
                     if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_DPAD_LEFT) {
                         closeAllDrawers()
                         return true
                     }
                     return super.dispatchKeyEvent(event)
+                }
+                if (vodDrawer.visibility == View.VISIBLE && code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    closeAllDrawers()
+                    return true
                 }
                 if (liveDrawer.visibility == View.VISIBLE) {
                     val focused = currentFocus
@@ -1270,10 +1440,6 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                 }
                 KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_SETTINGS -> {
                     openSettingsDrawer()
-                    return true
-                }
-                KeyEvent.KEYCODE_BACK -> {
-                    stopPlayback()
                     return true
                 }
             }

@@ -297,7 +297,7 @@ class FamilyMemoryStore:
                         "model": ctx.deepseek_model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.1,
-                        "max_tokens": 900,
+                        "max_tokens": 2000,
                         "response_format": {"type": "json_object"},
                     },
                 )

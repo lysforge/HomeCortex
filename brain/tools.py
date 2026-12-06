@@ -203,7 +203,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "control_tv",
-        "description": "遥控客厅电视盒子（HomeCortex TV）：暂停、继续播放、停止、快进、快退、下一集、上一集、换下一个/上一个频道、调大/调小/设置电视音量、静音、返回主页、返回上一页、打开手机投屏、打开指定大屏应用（如央视频、腾讯视频/极光、乐播投屏、TVBox）、息屏待机、亮屏唤醒或查询电视当前播放状态。",
+        "description": "遥控客厅电视盒子：暂停、继续播放、停止、快进、快退、下一集、上一集、换下一个/上一个频道、调大/调小/设置电视音量、静音、返回主页、返回上一页、打开手机投屏、打开直播/电影/电视剧/动画片/设置页面、息屏待机、亮屏唤醒，或查询电视盒子是否在线及当前播放状态。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -243,7 +243,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "app_name": {
                     "type": "string",
-                    "description": "仅 open_app 使用：应用名，如「腾讯视频」「云视听极光」「央视频」「乐播投屏」「TVBox」「亲宝」「设置」",
+                    "description": "仅 open_app 使用：页面名称，如「直播」「电影」「电视剧」「动画片」「投屏」「设置」",
                 },
                 "device_name": {
                     "type": "string",

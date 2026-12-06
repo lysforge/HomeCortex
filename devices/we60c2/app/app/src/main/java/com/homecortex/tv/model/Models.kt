@@ -251,6 +251,8 @@ data class PlayHistoryItem(
     val url: String = "",
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val lineKey: String = "",
+    val vodItemJson: String = "",
     val updatedAt: Long = System.currentTimeMillis()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -262,6 +264,8 @@ data class PlayHistoryItem(
         put("url", url)
         put("position_ms", positionMs)
         put("duration_ms", durationMs)
+        put("line_key", lineKey)
+        if (vodItemJson.isNotBlank()) put("vod_item_json", vodItemJson)
         put("updated_at", updatedAt)
     }
 
@@ -275,6 +279,8 @@ data class PlayHistoryItem(
             url = o.optString("url"),
             positionMs = o.optLong("position_ms", 0L),
             durationMs = o.optLong("duration_ms", 0L),
+            lineKey = o.optString("line_key", ""),
+            vodItemJson = o.optString("vod_item_json", ""),
             updatedAt = o.optLong("updated_at", 0L)
         )
     }

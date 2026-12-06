@@ -132,7 +132,15 @@ object PlayerBus {
             } catch (_: Exception) {
             }
         }
-        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+        try {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+        } catch (_: SecurityException) {
+            // Android 7.1.2 blocks setStreamVolume(0) under Do Not Disturb policy
+            try {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target.coerceAtLeast(1), AudioManager.FLAG_SHOW_UI)
+            } catch (_: Exception) {
+            }
+        }
         val actual = Math.round((target * 100f) / max).coerceIn(0, 100)
         updateState { it.copy(volume = actual) }
         return actual
@@ -155,7 +163,14 @@ object PlayerBus {
             } catch (_: Exception) {
             }
         }
-        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetLevel, AudioManager.FLAG_SHOW_UI)
+        try {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, targetLevel, AudioManager.FLAG_SHOW_UI)
+        } catch (_: SecurityException) {
+            try {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetLevel.coerceAtLeast(1), AudioManager.FLAG_SHOW_UI)
+            } catch (_: Exception) {
+            }
+        }
         val actual = Math.round((targetLevel * 100f) / max).coerceIn(0, 100)
         updateState { it.copy(volume = actual) }
         return actual
@@ -182,7 +197,15 @@ object PlayerBus {
         app.notifyStateChanged()
     }
 
-    fun saveVodHistory(item: VodItem, episodeIndex: Int, episodeName: String, url: String, posMs: Long, durMs: Long) {
+    fun saveVodHistory(
+        item: VodItem,
+        episodeIndex: Int,
+        episodeName: String,
+        url: String,
+        posMs: Long,
+        durMs: Long,
+        lineKey: String = ""
+    ) {
         HomeCortexApp.instance.configStore.upsertHistory(
             PlayHistoryItem(
                 key = "${item.sourceName}:${item.title}",
@@ -192,7 +215,9 @@ object PlayerBus {
                 episodeIndex = episodeIndex,
                 url = url,
                 positionMs = posMs,
-                durationMs = durMs
+                durationMs = durMs,
+                lineKey = lineKey,
+                vodItemJson = try { item.toFullJson().toString() } catch (_: Exception) { "" }
             )
         )
     }

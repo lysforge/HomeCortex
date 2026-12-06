@@ -355,15 +355,20 @@ class CloudAgentService : Service() {
                 if (best == null) {
                     okJson(false, "在已配置的影视源里没有找到可播放的《$query》，要不要换个片名试试？")
                 } else {
-                    val eps = best.allEpisodes()
-                    val hist = app.configStore.findHistory("${best.sourceName}:${best.title}")
+                    val hist = app.configStore.findHistory("${best.sourceName}:${best.title}", best.title)
+                    val preferredLine = hist?.lineKey?.takeIf { it.isNotBlank() && best.playGroups[it]?.isNotEmpty() == true }
+                    val eps = if (preferredLine != null) best.playGroups[preferredLine]!! else best.allEpisodes()
+                    val finishedLast = hist != null && hist.durationMs > 60_000L && hist.positionMs >= hist.durationMs - 10_000L
                     val epIndex = when {
                         reqEp > 0 -> (reqEp - 1).coerceIn(0, eps.lastIndex)
-                        hist != null -> hist.episodeIndex.coerceIn(0, eps.lastIndex)
+                        hist != null -> {
+                            val raw = hist.episodeIndex.coerceIn(0, eps.lastIndex)
+                            if (finishedLast && raw + 1 < eps.size) raw + 1 else raw
+                        }
                         else -> 0
                     }
                     val ep = eps[epIndex]
-                    val startMs = if (reqEp <= 0 && hist != null && hist.episodeIndex == epIndex) hist.positionMs else 0L
+                    val startMs = if (reqEp <= 0 && hist != null && hist.episodeIndex == epIndex && !finishedLast) hist.positionMs else 0L
                     PlayerBus.launchPlayback(
                         this,
                         PlayRequest(

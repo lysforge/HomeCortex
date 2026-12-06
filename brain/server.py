@@ -4,6 +4,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from typing import Any, Optional
@@ -54,7 +55,7 @@ LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8006"))
 REALTIME_TOKEN = os.environ.get("REALTIME_TOKEN", "").strip()
 VOICE_NAME = os.environ.get("QWEN_REALTIME_VOICE", "Tina").strip() or "Tina"
 VAD_THRESHOLD = float(os.environ.get("VAD_THRESHOLD", "0.5"))
-VAD_SILENCE_MS = int(os.environ.get("VAD_SILENCE_MS", "700"))
+VAD_SILENCE_MS = int(os.environ.get("VAD_SILENCE_MS", "1050"))
 DEFAULT_DEVICE_ID = os.environ.get("DEFAULT_DEVICE_ID", "02:00:00:00:00:01")
 
 greeting_cache = GreetingCache(VOICE_NAME)
@@ -79,14 +80,16 @@ def _build_instructions(ctx: AgentContext, extra_note: str = "") -> str:
         parts.append(f"[已登记 3D-Speaker 声纹家庭成员] {names}")
     tv_summary = tvbox_hub.prompt_summary()
     if tv_summary:
-        parts.append(f"[在线电视盒子] {tv_summary}")
+        parts.append(f"[客厅电视状态] {tv_summary}")
     if extra_note:
         parts.append(extra_note)
     parts.append(
         "[核心能力规则]\n"
         "- 当用户让你记住某人的声音、查看记住谁了、或删除某人声纹时，必须调用 enroll_voiceprint 工具（本人说记住我的声音用 use_next_turn=false；转述让下一个人来说用 use_next_turn=true），绝不能只嘴上答应不调工具。\n"
-        "- 音箱自身 vs 客厅电视严格区分：控制小爱音箱音乐/音箱音量时调用 play_music / control_speaker；凡是提到「电视/客厅电视/频道/央视/卫视/剧/电影/动画片/换台/电视声音/电视音量/投屏/关电视」或当前客厅电视正在播放且用户说「声音大一点/小一点/静音/暂停/继续/快进/下一集」时，必须调用 play_tv 或 control_tv 工具！\n"
-        "- 铁律：严禁在没有实际调用工具的情况下口头声称「已经调大音量」「已经切到CCTV-1」「已经开始播放」——必须先调用对应工具，拿到返回结果后再简短确认。\n"
+        "- 音箱自身 vs 客厅电视严格区分：控制小爱音箱音乐/音箱音量时调用 play_music / control_speaker；凡是提到「电视/客厅电视/频道/央视/卫视/剧/电影/动画片/换台/电视声音/电视音量/投屏/关电视」或当前客厅电视正在播放且用户说「声音大一点/小一点/静音/暂停/继续/快进/下一集」时，必须调用 play_tv 或 control_tv 工具，严禁调用 play_music！\n"
+        "- 投放设备不明确时先反问：如果用户只说「播放XX / 放一下XX」，既没说「电视/看/频道/电影/电视剧/动画片」，也没说「音箱/听/歌/儿歌/故事/音乐」，请先简短亲切地反问一句「请问是在电视上放，还是在音箱里放呀？」，等用户回答后再调用对应工具！\n"
+        "- 严禁擅自放歌：除非用户明确说出想听歌/儿歌/故事或具体歌名，绝不能因为家庭记忆里写着喜欢周杰伦/贝乐虎，就在听到模糊短句、杂音或电视指令时擅自调用 play_music！\n"
+        "- 铁律：严禁在没有实际调用工具的情况下口头声称「已经调大音量」「已经切到CCTV-1」「已经开始播放」「这就给你播XX」——必须先调用对应工具，拿到返回结果后再简短确认；如果用户只说了「电视播放」没说看什么，请反问想看什么，绝不要瞎猜并不调工具假装已播。\n"
         "- 防误触发：如果听到的内容断断续续、毫无逻辑、明显是电视里的台词或环境背景杂音（不是在对你下指令），绝不要乱切台或乱调音量，直接调用 end_conversation 静默结束对话。\n"
         "- 语音播报自然温暖、有情绪起伏、简洁口语化，严禁输出任何星号/井号/列表/括号动作。"
     )
@@ -117,6 +120,8 @@ class DeviceSession:
         self.active_response_kind: str = "speech"  # "speech" | "greeting"
         self.audio_started_for_resp: bool = False
         self.resp_had_tool_call: bool = False
+        self.turn_called_tv_tool: bool = False
+        self.turn_user_text: str = ""
         self.resp_transcript: list[str] = []
 
         self.last_user_pcm: bytes = b""
@@ -279,6 +284,8 @@ class DeviceSession:
         self.active_response_kind = "speech"
         self.audio_started_for_resp = False
         self.resp_had_tool_call = False
+        self.turn_called_tv_tool = False
+        self.turn_user_text = ""
         self.resp_transcript = []
         self.last_user_pcm = bytes(self.turn_pcm)
 
@@ -563,6 +570,7 @@ class DeviceSession:
                 elif etype == "conversation.item.input_audio_transcription.completed":
                     user_text = str(ev.get("transcript") or "").strip()
                     if user_text:
+                        self.turn_user_text = user_text
                         spk = self.current_speaker_name or ""
                         log.info("USER_ASR (turn=%d speaker=%s): %s", self.current_turn_id, spk or "?", user_text)
                         self.speaker_turns.append(("user", spk, user_text))
@@ -626,6 +634,25 @@ class DeviceSession:
                     if reply_text:
                         log.info("ASSISTANT_REPLY (turn=%d kind=%s): %s", self.current_turn_id, resp_kind, reply_text)
                         self.speaker_turns.append(("assistant", self.current_speaker_name, reply_text))
+                        # Anti-hallucination safety net: if Qwen claimed it started playing a TV show/channel
+                        # without actually invoking play_tv, dispatch play_tv now and end followup listening.
+                        if resp_kind == "speech" and not self.turn_called_tv_tool:
+                            recovered = self._detect_missed_tv_play(self.turn_user_text, reply_text)
+                            if recovered is not None:
+                                r_cmd, r_params = recovered
+                                log.warning(
+                                    "Recovered missed TV tool call (turn=%d): %s %s (user=%r reply=%r)",
+                                    self.current_turn_id, r_cmd, r_params, self.turn_user_text, reply_text,
+                                )
+                                self.turn_called_tv_tool = True
+                                self.should_end = True
+                                asyncio.create_task(
+                                    tvbox_hub.dispatch(
+                                        cmd=r_cmd,
+                                        params=r_params,
+                                        speaker=self.current_speaker_name or "",
+                                    )
+                                )
                         asyncio.create_task(
                             asyncio.to_thread(
                                 save_chat_record,
@@ -712,7 +739,151 @@ class DeviceSession:
                 self.qwen_ws = None
                 self.qwen_ready.clear()
 
+    @staticmethod
+    def _detect_missed_tv_play(user_text: str, reply_text: str) -> Optional[tuple[str, dict[str, Any]]]:
+        """Catch Qwen Realtime speech hallucinations where it claims to start TV playback without calling play_tv."""
+        if not tvbox_hub.list_online():
+            return None
+        u = (user_text or "").strip()
+        r = (reply_text or "").strip()
+        if not u or not r:
+            return None
+        # Only recover when the user actually expressed a TV / playback request (ignore ambient chatter)
+        if not re.search(r"(电视|播放|放一|播一|想看|看个|切到|换台|频道|央视|卫视|cctv)", u, re.IGNORECASE):
+            return None
+        # Must be an affirmative claim of starting/switching TV playback, not a clarifying question
+        if re.search(r"(想看什么|看哪|播什么|哪部|吗[？?]?$)", r):
+            return None
+        if not re.search(r"(电视|播|切到|切换)", r):
+            return None
+
+        # 1. Live TV channel (CCTV / 卫视 / 少儿频道)
+        live_pat = (
+            r"(CCTV[-－\s]?\d+\+?|央视[一二三四五六七八九十\d]+套?|"
+            r"(?:湖南|浙江|江苏|东方|北京|广东|深圳|安徽|山东|河南|河北|湖北|四川|辽宁|重庆|天津|东南|黑龙江|吉林|云南|贵州|江西|广西|陕西|山西|甘肃|宁夏|青海|新疆|西藏|内蒙古|海南|旅游|凤凰)卫视|"
+            r"少儿频道)"
+        )
+        m_live = re.search(live_pat, r, re.IGNORECASE) or re.search(live_pat, u, re.IGNORECASE)
+        if m_live:
+            return ("play_live", {"query": m_live.group(1).strip()})
+
+        # 2. VOD show title in 《...》 from reply (e.g. "好呀，这就给客厅电视播《汪汪队立大功》。")
+        m_vod = re.search(r"《([^》]{1,24})》", r) or re.search(r"《([^》]{1,24})》", u)
+        if m_vod:
+            title = m_vod.group(1).strip()
+            hint = "kids" if any(k in title for k in ("汪汪队", "佩奇", "熊出没", "奥特曼", "宝宝巴士", "动画", "猫和老鼠")) else "any"
+            return ("play_vod", {"query": title, "category_hint": hint})
+        return None
+
+    @staticmethod
+    def _is_blocked_music_call(user_text: str) -> Optional[str]:
+        """Prevent Qwen from randomly playing Jay Chou / Beilehu on ambient chatter or TV requests."""
+        u = (user_text or "").strip()
+        if not u:
+            return None
+        # 1. Explicit TV intent must NEVER trigger speaker music
+        if re.search(r"(电视|央视|卫视|频道|换台|电视剧|电影|动画片|投屏|cctv)", u, re.IGNORECASE) and not re.search(r"(音箱|儿歌|唱歌|音乐|首)", u):
+            return "用户说的是电视播放/控制，禁止调用 play_music 在音箱放歌！请改调用 play_tv 或反问想在电视看什么。"
+        # 2. Require at least one genuine music/audio/story/song keyword so garbled chatter ("现在好吃的", "开始") never triggers music
+        music_kw = re.search(
+            r"(听|歌|音乐|儿歌|故事|唱|放一|播一|播放|来一首|来首|下一首|上一首|循环|连播|"
+            r"周杰伦|稻香|贝乐虎|苹果香|极速赛车|赛车|警车|小兔子|宝宝巴士|恐龙|汪汪队|英文|英语|abc|睡前|摇篮曲|凤凰传奇|民族风)",
+            u,
+            re.IGNORECASE,
+        )
+        if not music_kw:
+            return "刚才听到的内容不是点歌指令（疑似环境杂音或未听清），禁止播放音乐！请直接调用 end_conversation 结束对话或简短礼貌确认。"
+        return None
+
+    @staticmethod
+    def _is_blocked_tv_control(user_text: str, action: str) -> Optional[str]:
+        """Prevent ambient chatter like '现在钱有点多' from randomly mutating TV volume/channel."""
+        u = (user_text or "").strip()
+        if not u or action == "status":
+            return None
+        tv_ctrl_kw = re.search(
+            r"(电视|声音|音量|大一点|小一点|大声|小声|调大|调小|静音|暂停|继续|停|退出|关闭|关机|关电视|"
+            r"快进|快退|下一集|上一集|换台|下个台|上个台|下一个|上一个|主页|首页|返回|投屏|息屏|亮屏|打开|看|播|需要|好的|行|是的|对)",
+            u,
+            re.IGNORECASE,
+        )
+        if not tv_ctrl_kw:
+            return "刚才听到的内容不是电视遥控指令（疑似环境杂音），禁止操控电视！请直接调用 end_conversation 静默结束对话。"
+        return None
+
+    def _needs_playback_target_clarification(self, user_text: str, fn_name: str, parsed_args: dict[str, Any]) -> bool:
+        """When TV is online and user says '播放汪汪队' without specifying TV vs speaker, ask first."""
+        if not tvbox_hub.list_online():
+            return False
+        u = (user_text or "").strip()
+        if not u:
+            return False
+        # Skip if the previous assistant turn already asked whether to use TV or speaker
+        last_asst = next((t for role, _, t in reversed(self.speaker_turns[-4:]) if role == "assistant"), "")
+        if "电视" in last_asst and ("音箱" in last_asst or "音响" in last_asst):
+            return False
+        # Skip live TV channels (CCTV / 卫视 / 频道 are obviously TV)
+        if fn_name == "play_tv" and str(parsed_args.get("content_type") or "") == "live":
+            return False
+        explicit_tv = bool(re.search(r"(电视|大屏|投屏|频道|央视|卫视|cctv|电影|电视剧|动画片|看)", u, re.IGNORECASE))
+        explicit_spk = bool(re.search(r"(音箱|音响|听|歌|儿歌|音乐|故事|唱|首|摇篮曲|睡前|音频|周杰伦|稻香|苹果香|最炫民族风|贝乐虎|宝宝巴士)", u, re.IGNORECASE))
+        if explicit_tv or explicit_spk:
+            return False
+        # Ambiguous play request like "播放汪汪队" / "放一下小猪佩奇" / "播放三国演义"
+        return bool(re.search(r"(播|放)", u))
+
     async def _run_tool_and_reply(self, ws: Any, fn_name: str, call_id: str, parsed_args: dict[str, Any]) -> None:
+        # Hard server-side intent guards against Qwen Realtime hallucinations on ambient audio / TV requests
+        if fn_name == "play_music":
+            block_reason = self._is_blocked_music_call(self.turn_user_text)
+            if block_reason:
+                log.warning("Blocked hallucinated play_music (user=%r args=%s)", self.turn_user_text, parsed_args)
+                if "环境杂音" in block_reason:
+                    self.should_end = True
+                if self.qwen_ws is ws:
+                    self.audio_started_for_resp = False
+                    self.resp_transcript = []
+                    await ws.send(json.dumps({
+                        "type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps({"ok": False, "error": block_reason}, ensure_ascii=False)},
+                    }))
+                    await ws.send(json.dumps({"type": "response.create"}))
+                return
+        if fn_name in ("play_music", "play_tv") and self._needs_playback_target_clarification(self.turn_user_text, fn_name, parsed_args):
+            log.info("Clarifying TV vs speaker target before %s (user=%r)", fn_name, self.turn_user_text)
+            if self.qwen_ws is ws:
+                self.audio_started_for_resp = False
+                self.resp_transcript = []
+                await ws.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps({
+                            "ok": False,
+                            "need_clarification": True,
+                            "instruction": "用户没有说明是在电视上播放还是在音箱里播放，请先用简短自然的一句话反问：请问是在电视上放，还是在音箱里放呀？等用户回答后再执行播放。",
+                        }, ensure_ascii=False),
+                    },
+                }))
+                await ws.send(json.dumps({"type": "response.create"}))
+            return
+        elif fn_name == "control_tv":
+            act = str(parsed_args.get("action") or "").strip().lower()
+            block_reason = self._is_blocked_tv_control(self.turn_user_text, act)
+            if block_reason:
+                log.warning("Blocked hallucinated control_tv (user=%r args=%s)", self.turn_user_text, parsed_args)
+                self.should_end = True
+                if self.qwen_ws is ws:
+                    self.audio_started_for_resp = False
+                    self.resp_transcript = []
+                    await ws.send(json.dumps({
+                        "type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps({"ok": False, "error": block_reason}, ensure_ascii=False)},
+                    }))
+                    await ws.send(json.dumps({"type": "response.create"}))
+                return
+
         def _on_music_plan(plan: MusicPlan) -> None:
             self.pending_music_plan = plan
             self.last_music_plan = plan
@@ -728,6 +899,7 @@ class DeviceSession:
             self.should_end = True
 
         async def _on_tvbox_cmd(cmd: str, tv_args: dict[str, Any]) -> str:
+            self.turn_called_tv_tool = True
             device_name = str(tv_args.get("device_name") or "").strip()
             res = await tvbox_hub.dispatch(
                 cmd=cmd,
@@ -735,11 +907,20 @@ class DeviceSession:
                 device_name=device_name,
                 speaker=self.current_speaker_name or "",
             )
-            # 电视开始播放或执行操控后，回复完确认语立即结束连续监听，防止电视出声串进音箱麦克风导致乱切台/自言自语
             action = str(tv_args.get("action") or "").strip().lower()
-            if res.get("ok") and (cmd in ("play_live", "play_vod", "play_url") or (cmd == "control" and action != "status")):
+            # 电视离线或开始播放/执行遥控后，简短播报完即结束连续监听，防止环境串音
+            if res.get("offline"):
                 self.should_end = True
-            return json.dumps(res, ensure_ascii=False)
+            elif res.get("ok") and (cmd in ("play_live", "play_vod", "play_url") or (cmd == "control" and action != "status")):
+                self.should_end = True
+            # 只把简洁结果返给 Qwen（去掉异步尚未刷新的旧 state，避免误导模型以为没切过去！）
+            clean_res = {
+                "ok": bool(res.get("ok")),
+                "message": str(res.get("message") or ("操作已完成。" if res.get("ok") else "电视盒子当前无法响应。")),
+            }
+            if res.get("offline"):
+                clean_res["offline"] = True
+            return json.dumps(clean_res, ensure_ascii=False)
 
         result = await execute_tool(
             fn_name,
@@ -930,6 +1111,8 @@ class DeviceSession:
         self.turn_speech_started = False
         self.turn_committed = False
         self.turn_buffer_committed = False
+        self.turn_called_tv_tool = False
+        self.turn_user_text = ""
         self.should_end = False
         self.pending_music_plan = None
         log.info("Turn start id=%d activation=%s wakeup_pcm=%dB", turn_id, activation, len(wakeup_pcm))

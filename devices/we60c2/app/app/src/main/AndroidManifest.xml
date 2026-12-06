@@ -55,7 +55,8 @@
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize"
             android:exported="false"
             android:launchMode="singleTop"
-            android:screenOrientation="landscape" />
+            android:screenOrientation="landscape"
+            android:theme="@style/Theme.HomeCortexTV.Player" />
 
         <activity
             android:name=".ui.CastActivity"

@@ -1,10 +1,14 @@
 package com.homecortex.tv.ui
 
 import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -55,6 +59,11 @@ class VodActivity : AppCompatActivity() {
     private lateinit var filterToggleBtn: TextView
     private lateinit var searchBarContainer: LinearLayout
     private lateinit var searchInput: EditText
+    private lateinit var pinyinDisplayTv: TextView
+    private lateinit var candidateRow: LinearLayout
+    private lateinit var firstKeyBtn: View
+    private var pinyinBuffer: String = ""
+    private var pendingRemoteQuery: String = ""
     private lateinit var genreBar: HorizontalScrollView
     private lateinit var genreRow: LinearLayout
     private lateinit var advancedFilterPanel: LinearLayout
@@ -102,8 +111,14 @@ class VodActivity : AppCompatActivity() {
             else -> "电影"
         }
         isSearchMode = (section == "search" || section == "all")
+        pendingRemoteQuery = intent.getStringExtra("initial_query")?.trim().orEmpty()
+        if (pendingRemoteQuery.isNotEmpty()) {
+            isSearchMode = true
+            pageTitle = "搜索"
+        }
 
         setContentView(buildRootView())
+        activeInstance = this
 
         val directJson = intent.getStringExtra("direct_vod_json")
         if (!directJson.isNullOrBlank()) {
@@ -115,12 +130,63 @@ class VodActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
         }
+        if (pendingRemoteQuery.isNotEmpty()) {
+            searchInput.setText(pendingRemoteQuery)
+        }
         bootstrapSources()
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        val rq = intent?.getStringExtra("initial_query")?.trim().orEmpty()
+        if (rq.isNotEmpty()) {
+            applyRemoteSearchQuery(rq)
+        }
+    }
+
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         activeLoadJob?.cancel()
         super.onDestroy()
+    }
+
+    private fun applyRemoteSearchQuery(q: String) {
+        if (detailOverlay.visibility == View.VISIBLE) closeDetailOverlay()
+        searchBarContainer.visibility = View.VISIBLE
+        genreBar.visibility = View.GONE
+        filterToggleBtn.visibility = View.GONE
+        toggleAdvancedFilters(false)
+        isSearchMode = true
+        pinyinBuffer = ""
+        searchInput.setText(q)
+        updatePinyinUi()
+        performKeywordSearch(q)
+        Toast.makeText(this, "手机已推送搜索：$q", Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @Volatile
+        var activeInstance: VodActivity? = null
+            private set
+
+        fun pushRemoteSearch(context: Context, query: String) {
+            mainHandler.post {
+                val cur = activeInstance
+                if (cur != null && !cur.isFinishing) {
+                    cur.applyRemoteSearchQuery(query)
+                } else {
+                    val i = Intent(context, VodActivity::class.java).apply {
+                        putExtra("category", "search")
+                        putExtra("title", "搜索")
+                        putExtra("initial_query", query)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    context.startActivity(i)
+                }
+            }
+        }
     }
 
     @Deprecated("Handle detail overlay back cleanly")
@@ -164,7 +230,7 @@ class VodActivity : AppCompatActivity() {
         val backBtn = TvUiKit.makeNavPill(this, "← 返回") { finish() }
         val titleTv = TextView(this).apply {
             text = pageTitle
-            setTextColor(Color.WHITE)
+            setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(d(14), 0, d(18), 0)
@@ -208,7 +274,7 @@ class VodActivity : AppCompatActivity() {
                 filterToggleBtn.visibility = View.GONE
                 toggleAdvancedFilters(false)
                 isSearchMode = true
-                searchInput.requestFocus()
+                if (::firstKeyBtn.isInitialized) firstKeyBtn.requestFocus()
             }
         }
 
@@ -236,8 +302,8 @@ class VodActivity : AppCompatActivity() {
             clipToPadding = false
             setPadding(d(36), d(8), d(36), d(10))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#131722"))
-                setStroke(d(1), Color.parseColor("#14FFFFFF"))
+                setColor(Color.parseColor("#EBFFFFFF"))
+                setStroke(d(1), Color.parseColor("#D6DFEE"))
             }
             visibility = View.GONE
 
@@ -254,14 +320,22 @@ class VodActivity : AppCompatActivity() {
         }
         browseContainer.addView(advancedFilterPanel)
 
-        // ==================== 3. 搜索栏（仅搜索模式显示） ====================
+        // ==================== 3. 内置中文拼音 + 手机扫码搜索面板（无外置中文输入法也能轻松搜中文！） ====================
         searchBarContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(d(36), d(4), d(36), d(10))
+            setPadding(d(34), d(2), d(34), d(8))
             visibility = if (isSearchMode) View.VISIBLE else View.GONE
 
+            val leftCol = LinearLayout(this@VodActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+
+            // Row 1: Display box + Pinyin buffer badge + 搜索 / 退格 / 清空
             val row = LinearLayout(this@VodActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -269,47 +343,132 @@ class VodActivity : AppCompatActivity() {
                 clipToPadding = false
             }
             searchInput = EditText(this@VodActivity).apply {
-                hint = "输入电影、电视剧或动画片名称..."
-                setHintTextColor(Color.parseColor("#64748B"))
-                setTextColor(Color.WHITE)
+                hint = "按下方拼音字母拼中文，或右侧手机扫码搜片..."
+                setHintTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setSingleLine(true)
+                isFocusable = false // Avoid broken AOSP Latin soft keyboard hijacking TV remote
                 imeOptions = EditorInfo.IME_ACTION_SEARCH
-                setPadding(d(18), d(10), d(18), d(10))
+                setPadding(d(16), d(9), d(16), d(9))
                 setBackgroundResource(R.drawable.bg_card_selector)
-                setOnEditorActionListener { _, _, _ ->
-                    performKeywordSearch(text.toString())
-                    true
+            }
+            pinyinDisplayTv = TextView(this@VodActivity).apply {
+                setTextColor(TvUiKit.COLOR_GOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(d(10), d(6), d(10), d(6))
+                background = GradientDrawable().apply {
+                    setColor(TvUiKit.COLOR_GOLD_SOFT)
+                    cornerRadius = d(8).toFloat()
                 }
+                visibility = View.GONE
             }
             val goBtn = TvUiKit.makeGlassCta(this@VodActivity, "搜索", primary = true) {
-                performKeywordSearch(searchInput.text.toString())
+                val q = (searchInput.text.toString() + pinyinBuffer).trim()
+                pinyinBuffer = ""
+                updatePinyinUi()
+                performKeywordSearch(q)
+            }
+            val delBtn = TvUiKit.makeNavPill(this@VodActivity, "退格") {
+                if (pinyinBuffer.isNotEmpty()) {
+                    pinyinBuffer = pinyinBuffer.dropLast(1)
+                } else {
+                    val cur = searchInput.text.toString()
+                    if (cur.isNotEmpty()) searchInput.setText(cur.dropLast(1))
+                }
+                updatePinyinUi()
+            }
+            val clearBtn = TvUiKit.makeNavPill(this@VodActivity, "清空") {
+                pinyinBuffer = ""
+                searchInput.setText("")
+                updatePinyinUi()
             }
             row.addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(goBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = d(12)
-            })
-            addView(row)
+            row.addView(pinyinDisplayTv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = d(8) })
+            row.addView(goBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = d(10) })
+            row.addView(delBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = d(8) })
+            row.addView(clearBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = d(6) })
+            leftCol.addView(row)
 
-            val hotScroll = HorizontalScrollView(this@VodActivity).apply {
+            // Row 2: Live Chinese Candidates & Pinyin-Initial Shortcuts (or Hot Chips when empty)
+            val candScroll = HorizontalScrollView(this@VodActivity).apply {
                 isHorizontalScrollBarEnabled = false
-                setPadding(0, d(10), 0, 0)
+                clipChildren = false
+                clipToPadding = false
+                setPadding(0, d(8), 0, d(6))
             }
-            val hotRow = LinearLayout(this@VodActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            val hots = listOf("小猪佩奇", "汪汪队", "熊出没", "奥特曼", "三国演义", "西游记", "流浪地球", "甄嬛传", "庆余年")
-            hots.forEachIndexed { i, kw ->
-                val p = makeFilterChip(kw, selected = false) {
-                    searchInput.setText(kw)
-                    performKeywordSearch(kw)
+            candidateRow = LinearLayout(this@VodActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+            candScroll.addView(candidateRow)
+            leftCol.addView(candScroll)
+
+            // Rows 3 & 4: Compact 2-row 26-letter A-Z Pinyin Keyboard (13 keys per row)
+            val rowsLetters = listOf("ABCDEFGHIJKLM", "NOPQRSTUVWXYZ")
+            rowsLetters.forEachIndexed { rIdx, letters ->
+                val kRow = LinearLayout(this@VodActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    clipChildren = false
+                    clipToPadding = false
+                    setPadding(0, d(2), 0, d(2))
                 }
-                hotRow.addView(p, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    if (i > 0) leftMargin = d(8)
+                letters.forEachIndexed { cIdx, ch ->
+                    val keyTv = makeKeyButton(ch.toString()) {
+                        pinyinBuffer += ch.lowercaseChar()
+                        updatePinyinUi()
+                    }
+                    if (rIdx == 0 && cIdx == 0) firstKeyBtn = keyTv
+                    kRow.addView(
+                        keyTv,
+                        LinearLayout.LayoutParams(0, d(36), 1f).apply {
+                            if (cIdx > 0) leftMargin = d(5)
+                        }
+                    )
+                }
+                leftCol.addView(kRow)
+            }
+
+            addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+            // Right side: Compact Phone Scan-to-Search QR Code (WeChat / Camera -> Phone Chinese Keyboard!)
+            val qrCard = LinearLayout(this@VodActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(d(12), d(10), d(12), d(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F5FFFFFF"))
+                    setStroke(d(1), Color.parseColor("#D6DFEE"))
+                    cornerRadius = d(14).toFloat()
+                }
+                val ip = com.homecortex.tv.data.ConfigStore.getLocalIpAddress()
+                val port = HomeCortexApp.instance.configStore.load().webPort
+                val qrUrl = "http://$ip:$port/search"
+                val qrImg = ImageView(this@VodActivity).apply {
+                    setBackgroundColor(Color.WHITE)
+                    setPadding(d(4), d(4), d(4), d(4))
+                    val bmp = QrHelper.generate(qrUrl, d(116))
+                    if (bmp != null) setImageBitmap(bmp)
+                }
+                addView(qrImg, LinearLayout.LayoutParams(d(116), d(116)))
+                addView(TextView(this@VodActivity).apply {
+                    text = "手机扫码中文搜片"
+                    setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setPadding(0, d(6), 0, 0)
                 })
             }
-            hotScroll.addView(hotRow)
-            addView(hotScroll)
+            addView(qrCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = d(16)
+            })
         }
         browseContainer.addView(searchBarContainer)
+        updatePinyinUi()
 
         // ==================== 4. 轻量提示条（有内容时自动隐身，不占空间） ====================
         statusTv = TextView(this).apply {
@@ -366,7 +525,7 @@ class VodActivity : AppCompatActivity() {
         } else {
             filterToggleBtn.text = if (isFilterExpanded) "收起筛选" else "筛选"
             filterToggleBtn.isSelected = isFilterExpanded
-            filterToggleBtn.setTextColor(if (isFilterExpanded) TvUiKit.COLOR_GOLD else Color.parseColor("#B6C0D2"))
+            filterToggleBtn.setTextColor(if (isFilterExpanded) TvUiKit.COLOR_GOLD else TvUiKit.COLOR_TEXT_PRIMARY)
         }
     }
 
@@ -397,17 +556,17 @@ class VodActivity : AppCompatActivity() {
     private fun makeFilterChip(text: String, selected: Boolean, onClick: () -> Unit): TextView {
         val d = { v: Int -> TvUiKit.dp(this, v) }
         val normalBg = GradientDrawable().apply {
-            setColor(if (selected) TvUiKit.COLOR_GOLD_SOFT else Color.parseColor("#12FFFFFF"))
-            if (selected) setStroke(d(1), Color.parseColor("#88E5A04B"))
+            setColor(if (selected) TvUiKit.COLOR_GOLD_SOFT else Color.parseColor("#EBFFFFFF"))
+            setStroke(d(1), if (selected) Color.parseColor("#662563EB") else Color.parseColor("#D6DFEE"))
             cornerRadius = d(999).toFloat()
         }
         val focusBg = GradientDrawable().apply {
-            setColor(Color.WHITE)
+            setColor(TvUiKit.COLOR_GOLD)
             cornerRadius = d(999).toFloat()
         }
         return TextView(this).apply {
             this.text = text
-            setTextColor(if (selected) TvUiKit.COLOR_GOLD else Color.parseColor("#CBD5E1"))
+            setTextColor(if (selected) TvUiKit.COLOR_GOLD else TvUiKit.COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             gravity = Gravity.CENTER
@@ -417,13 +576,93 @@ class VodActivity : AppCompatActivity() {
                 background = if (focused) focusBg else normalBg
                 setTextColor(
                     when {
-                        focused -> TvUiKit.COLOR_BG_DEEP
+                        focused -> Color.WHITE
                         selected -> TvUiKit.COLOR_GOLD
-                        else -> Color.parseColor("#CBD5E1")
+                        else -> TvUiKit.COLOR_TEXT_PRIMARY
                     }
                 )
             }
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeKeyButton(label: String, onClick: () -> Unit): TextView {
+        val d = { v: Int -> TvUiKit.dp(this, v) }
+        val normalBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#F5FFFFFF"))
+            setStroke(d(1), Color.parseColor("#CFD8E8"))
+            cornerRadius = d(8).toFloat()
+        }
+        val focusBg = GradientDrawable().apply {
+            setColor(TvUiKit.COLOR_GOLD)
+            cornerRadius = d(8).toFloat()
+        }
+        return TextView(this).apply {
+            text = label
+            setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = normalBg
+            TvUiKit.attachFocusScale(this, 1.08f) { focused ->
+                background = if (focused) focusBg else normalBg
+                setTextColor(if (focused) Color.WHITE else TvUiKit.COLOR_TEXT_PRIMARY)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun updatePinyinUi() {
+        val d = { v: Int -> TvUiKit.dp(this, v) }
+        if (pinyinBuffer.isNotEmpty()) {
+            pinyinDisplayTv.text = pinyinBuffer
+            pinyinDisplayTv.visibility = View.VISIBLE
+        } else {
+            pinyinDisplayTv.visibility = View.GONE
+        }
+        candidateRow.removeAllViews()
+        if (pinyinBuffer.isEmpty()) {
+            val hots = listOf("汪汪队", "小猪佩奇", "熊出没", "奥特曼", "三国演义", "西游记", "流浪地球", "甄嬛传", "庆余年")
+            hots.forEachIndexed { i, kw ->
+                val p = makeFilterChip(kw, selected = false) {
+                    searchInput.setText(kw)
+                    performKeywordSearch(kw)
+                }
+                candidateRow.addView(p, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (i > 0) leftMargin = d(8)
+                })
+            }
+            return
+        }
+        val cands = TvPinyinHelper.candidatesFor(pinyinBuffer)
+        if (cands.isEmpty()) {
+            val rawChip = makeFilterChip("直接搜「$pinyinBuffer」", selected = true) {
+                val q = (searchInput.text.toString() + pinyinBuffer).trim()
+                pinyinBuffer = ""
+                searchInput.setText(q)
+                updatePinyinUi()
+                performKeywordSearch(q)
+            }
+            candidateRow.addView(rawChip)
+            return
+        }
+        cands.forEachIndexed { i, cand ->
+            val chip = makeFilterChip(cand.text, selected = cand.isFullTitle) {
+                if (cand.isFullTitle) {
+                    pinyinBuffer = ""
+                    searchInput.setText(cand.text)
+                    updatePinyinUi()
+                    performKeywordSearch(cand.text)
+                } else {
+                    val next = searchInput.text.toString() + cand.text
+                    pinyinBuffer = ""
+                    searchInput.setText(next)
+                    updatePinyinUi()
+                }
+            }
+            candidateRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                if (i > 0) leftMargin = d(7)
+            })
         }
     }
 
@@ -466,7 +705,13 @@ class VodActivity : AppCompatActivity() {
 
             rebuildGenreRow()
             if (isSearchMode) {
-                searchInput.requestFocus()
+                if (pendingRemoteQuery.isNotEmpty()) {
+                    val rq = pendingRemoteQuery
+                    pendingRemoteQuery = ""
+                    performKeywordSearch(rq)
+                } else if (::firstKeyBtn.isInitialized) {
+                    firstKeyBtn.requestFocus()
+                }
             } else {
                 loadFilteredPage(reset = true)
             }
@@ -621,7 +866,7 @@ class VodActivity : AppCompatActivity() {
         if (aliveSources.size <= 1) return
         val mgr = HomeCortexApp.instance.vodManager
         val labels = aliveSources.map { "${mgr.cleanSourceDisplayName(it.source.name)} (${it.latencyMs}ms)" }.toTypedArray()
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
             .setTitle("切换片库")
             .setItems(labels) { _, which ->
                 activeSource = aliveSources[which]
@@ -639,7 +884,9 @@ class VodActivity : AppCompatActivity() {
 
     private fun openDetailOverlay(item: VodItem) {
         lastFocusedBeforeDetail = currentFocus
-        renderDetailOverlay(item, selectedLineKey = null, selectedRangeIdx = 0)
+        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}", item.title)
+        val initialRange = if (hist != null && hist.episodeIndex >= 0) hist.episodeIndex / 32 else 0
+        renderDetailOverlay(item, selectedLineKey = hist?.lineKey?.takeIf { it.isNotBlank() }, selectedRangeIdx = initialRange)
         detailOverlay.visibility = View.VISIBLE
         detailOverlay.scrollTo(0, 0)
     }
@@ -660,8 +907,10 @@ class VodActivity : AppCompatActivity() {
             ?: ""
         val episodes = item.playGroups[activeLineKey].orEmpty()
 
-        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}")
-        val resumeIdx = (hist?.episodeIndex ?: 0).coerceIn(0, (episodes.size - 1).coerceAtLeast(0))
+        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}", item.title)
+        val finishedLast = hist != null && hist.durationMs > 60_000L && hist.positionMs >= hist.durationMs - 10_000L
+        val rawResumeIdx = (hist?.episodeIndex ?: 0).coerceIn(0, (episodes.size - 1).coerceAtLeast(0))
+        val resumeIdx = if (finishedLast && rawResumeIdx + 1 < episodes.size) rawResumeIdx + 1 else rawResumeIdx
 
         // 顶部极简返回条
         val topBar = LinearLayout(this).apply {
@@ -683,8 +932,8 @@ class VodActivity : AppCompatActivity() {
 
         val posterFrame = FrameLayout(this).apply {
             background = GradientDrawable().apply {
-                setColor(TvUiKit.COLOR_SURFACE)
-                setStroke(d(1), Color.parseColor("#24FFFFFF"))
+                setColor(Color.parseColor("#E2E8F0"))
+                setStroke(d(1), Color.parseColor("#D6DFEE"))
                 cornerRadius = d(14).toFloat()
             }
             clipToOutline = true
@@ -706,7 +955,7 @@ class VodActivity : AppCompatActivity() {
         }
         infoCol.addView(TextView(this).apply {
             text = item.title
-            setTextColor(Color.WHITE)
+            setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
             typeface = Typeface.DEFAULT_BOLD
         })
@@ -721,8 +970,8 @@ class VodActivity : AppCompatActivity() {
                 val b = TvUiKit.makeBadge(
                     this,
                     txt,
-                    if (idx == 0) TvUiKit.COLOR_GOLD_SOFT else Color.parseColor("#18FFFFFF"),
-                    if (idx == 0) TvUiKit.COLOR_GOLD else Color.parseColor("#CBD5E1")
+                    if (idx == 0) TvUiKit.COLOR_GOLD_SOFT else Color.parseColor("#E6EDF7"),
+                    if (idx == 0) TvUiKit.COLOR_GOLD else Color.parseColor("#334155")
                 )
                 badgeRow.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     if (idx > 0) leftMargin = d(8)
@@ -737,7 +986,7 @@ class VodActivity : AppCompatActivity() {
         if (castInfo.isNotBlank()) {
             infoCol.addView(TextView(this).apply {
                 text = castInfo
-                setTextColor(Color.parseColor("#9BA3B7"))
+                setTextColor(TvUiKit.COLOR_TEXT_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
@@ -747,7 +996,7 @@ class VodActivity : AppCompatActivity() {
         if (item.description.isNotBlank()) {
             infoCol.addView(TextView(this).apply {
                 text = item.description
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(Color.parseColor("#334155"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 maxLines = 4
                 ellipsize = TextUtils.TruncateAt.END
@@ -758,7 +1007,7 @@ class VodActivity : AppCompatActivity() {
 
         val playLabel = when {
             episodes.isEmpty() -> "暂无可播线路"
-            hist != null && hist.positionMs > 5000L -> "▶ 继续观看 · ${episodes[resumeIdx].name}"
+            hist != null && (hist.positionMs > 5000L || resumeIdx > 0) -> "▶ 继续观看 · ${episodes[resumeIdx].name}"
             episodes.size > 1 -> "▶ 播放 ${episodes.first().name}"
             else -> "▶ 立即播放"
         }
@@ -820,7 +1069,7 @@ class VodActivity : AppCompatActivity() {
                 setPadding(0, d(20), 0, d(10))
                 addView(TextView(this@VodActivity).apply {
                     text = "选集（共 ${episodes.size} 集）"
-                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                     typeface = Typeface.DEFAULT_BOLD
                 })
@@ -857,7 +1106,7 @@ class VodActivity : AppCompatActivity() {
                 val isLastWatched = (hist != null && hist.episodeIndex == idx)
                 val epBtn = TextView(this).apply {
                     text = ep.name
-                    setTextColor(if (isLastWatched) TvUiKit.COLOR_GOLD else Color.WHITE)
+                    setTextColor(if (isLastWatched) TvUiKit.COLOR_GOLD else TvUiKit.COLOR_TEXT_PRIMARY)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                     typeface = Typeface.DEFAULT_BOLD
                     gravity = Gravity.CENTER
@@ -865,7 +1114,9 @@ class VodActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(d(8), d(11), d(8), d(11))
                     setBackgroundResource(R.drawable.bg_card_selector)
-                    TvUiKit.attachFocusScale(this, 1.05f)
+                    TvUiKit.attachFocusScale(this, 1.05f) { focused ->
+                        setTextColor(if (focused || isLastWatched) TvUiKit.COLOR_GOLD else TvUiKit.COLOR_TEXT_PRIMARY)
+                    }
                     setOnClickListener { playVodEpisode(item, episodes, idx, activeLineKey) }
                 }
                 rowLayout?.addView(
@@ -887,8 +1138,9 @@ class VodActivity : AppCompatActivity() {
     }
 
     private fun playVodEpisode(item: VodItem, eps: List<Episode>, index: Int, lineKey: String = "") {
-        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}")
-        val startMs = if (hist != null && hist.episodeIndex == index) hist.positionMs else 0L
+        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}", item.title)
+        val finishedLast = hist != null && hist.episodeIndex == index && hist.durationMs > 60_000L && hist.positionMs >= hist.durationMs - 10_000L
+        val startMs = if (hist != null && hist.episodeIndex == index && !finishedLast) hist.positionMs else 0L
         PlayerBus.launchPlayback(
             this,
             PlayRequest(
@@ -910,13 +1162,13 @@ class VodActivity : AppCompatActivity() {
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VodVH {
             val d = { v: Int -> TvUiKit.dp(this@VodActivity, v) }
             val normalFrameBg = GradientDrawable().apply {
-                setColor(TvUiKit.COLOR_SURFACE)
-                setStroke(d(1), Color.parseColor("#16FFFFFF"))
+                setColor(Color.parseColor("#E2E8F0"))
+                setStroke(d(1), Color.parseColor("#D6DFEE"))
                 cornerRadius = d(12).toFloat()
             }
             val focusFrameBg = GradientDrawable().apply {
-                setColor(TvUiKit.COLOR_SURFACE)
-                setStroke(d(3), Color.WHITE)
+                setColor(Color.WHITE)
+                setStroke(d(3), TvUiKit.COLOR_GOLD)
                 cornerRadius = d(12).toFloat()
             }
 
@@ -962,7 +1214,7 @@ class VodActivity : AppCompatActivity() {
             )
 
             val title = TextView(this@VodActivity).apply {
-                setTextColor(Color.parseColor("#D8DEE9"))
+                setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 1
@@ -1016,7 +1268,7 @@ class VodActivity : AppCompatActivity() {
                 v.animate().scaleX(if (hasFocus) 1.05f else 1.0f).scaleY(if (hasFocus) 1.05f else 1.0f).setDuration(130).start()
                 v.elevation = if (hasFocus) 18f else 2f
                 holder.posterFrame.background = if (hasFocus) holder.focusBg else holder.normalBg
-                holder.title.setTextColor(if (hasFocus) Color.WHITE else Color.parseColor("#D8DEE9"))
+                holder.title.setTextColor(if (hasFocus) TvUiKit.COLOR_GOLD else TvUiKit.COLOR_TEXT_PRIMARY)
                 if (hasFocus && !isSearchMode && hasMorePages && position >= items.size - 12) {
                     loadFilteredPage(reset = false)
                 }

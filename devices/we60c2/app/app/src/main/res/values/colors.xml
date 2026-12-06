@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_deep">#0B0D12</color>
-    <color name="bg_surface">#13161E</color>
-    <color name="bg_card">#181C26</color>
-    <color name="bg_card_focus">#242A38</color>
-    <color name="accent_gold">#E5A04B</color>
-    <color name="accent_cyan">#E5A04B</color>
-    <color name="accent_teal">#34D399</color>
-    <color name="accent_amber">#E5A04B</color>
-    <color name="accent_rose">#FB7185</color>
-    <color name="accent_purple">#A78BFA</color>
-    <color name="text_primary">#F3F5F8</color>
-    <color name="text_secondary">#8E97AB</color>
-    <color name="status_online">#34D399</color>
-    <color name="status_offline">#64748B</color>
+    <color name="bg_deep">#F2F5FA</color>
+    <color name="bg_surface">#FFFFFF</color>
+    <color name="bg_card">#FFFFFF</color>
+    <color name="bg_card_focus">#EFF6FF</color>
+    <color name="accent_gold">#2563EB</color>
+    <color name="accent_cyan">#2563EB</color>
+    <color name="accent_teal">#10B981</color>
+    <color name="accent_amber">#F59E0B</color>
+    <color name="accent_rose">#F43F5E</color>
+    <color name="accent_purple">#7C3AED</color>
+    <color name="text_primary">#151C28</color>
+    <color name="text_secondary">#647084</color>
+    <color name="status_online">#10B981</color>
+    <color name="status_offline">#94A3B8</color>
 </resources>

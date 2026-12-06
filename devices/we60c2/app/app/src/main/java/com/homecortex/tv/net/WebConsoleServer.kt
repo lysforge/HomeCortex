@@ -34,6 +34,20 @@ class WebConsoleServer(
                 uri == "/" || uri == "/index.html" ->
                     newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", CONSOLE_HTML)
 
+                uri == "/search" ->
+                    newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", PHONE_SEARCH_HTML)
+
+                uri == "/api/tv_search" && session.method == Method.POST -> {
+                    val req = JSONObject(bodyText)
+                    val q = req.optString("query", "").trim()
+                    if (q.isEmpty()) {
+                        jsonErr("请输入片名")
+                    } else {
+                        com.homecortex.tv.ui.VodActivity.pushRemoteSearch(HomeCortexApp.instance, q)
+                        jsonOk(JSONObject().put("ok", true).put("message", "已推送到电视搜索：$q"))
+                    }
+                }
+
                 uri == "/api/status" -> {
                     val app = HomeCortexApp.instance
                     val cfg = app.configStore.load()
@@ -163,6 +177,63 @@ class WebConsoleServer(
     }
 
     companion object {
+        private const val PHONE_SEARCH_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>手机搜片 · 客厅电视</title>
+<style>
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:#090C13; color:#F8FAFC; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; box-sizing:border-box; }
+  .box { width:100%; max-width:440px; background:#141A29; border:1px solid #26314A; border-radius:20px; padding:24px; }
+  h1 { margin:0 0 8px; font-size:22px; }
+  p { margin:0 0 18px; color:#94A3B8; font-size:14px; }
+  input { width:100%; box-sizing:border-box; background:#0B101C; border:1.5px solid #334155; color:#fff; border-radius:12px; padding:14px 16px; font-size:17px; outline:none; }
+  input:focus { border-color:#38BDF8; }
+  button.primary { width:100%; margin-top:14px; background:#fff; color:#090C13; border:none; border-radius:12px; padding:14px; font-size:16px; font-weight:700; cursor:pointer; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:18px; }
+  .chip { background:#1E293B; color:#E2E8F0; border:none; border-radius:999px; padding:8px 14px; font-size:14px; cursor:pointer; }
+  #msg { margin-top:14px; font-size:14px; color:#38BDF8; min-height:20px; text-align:center; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>📺 手机输入 · 推送到电视</h1>
+  <p>用手机中文键盘或语音输入，点击即可在电视上直接搜片</p>
+  <input id="q" type="search" placeholder="输入电影、电视剧或动画片名..." autofocus />
+  <button class="primary" onclick="send()">发送到电视搜索</button>
+  <div class="chips">
+    <button class="chip" onclick="quick('汪汪队')">汪汪队</button>
+    <button class="chip" onclick="quick('小猪佩奇')">小猪佩奇</button>
+    <button class="chip" onclick="quick('熊出没')">熊出没</button>
+    <button class="chip" onclick="quick('奥特曼')">奥特曼</button>
+    <button class="chip" onclick="quick('三国演义')">三国演义</button>
+    <button class="chip" onclick="quick('西游记')">西游记</button>
+    <button class="chip" onclick="quick('流浪地球')">流浪地球</button>
+    <button class="chip" onclick="quick('甄嬛传')">甄嬛传</button>
+  </div>
+  <div id="msg"></div>
+</div>
+<script>
+const input = document.getElementById('q');
+input.addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
+function quick(w) { input.value = w; send(); }
+async function send() {
+  const q = input.value.trim();
+  if (!q) return;
+  document.getElementById('msg').textContent = '正在推送到电视...';
+  try {
+    const r = await fetch('/api/tv_search', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query:q}) });
+    const d = await r.json();
+    document.getElementById('msg').textContent = d.ok ? '✓ 已在电视上搜索「' + q + '」' : (d.message || '推送失败');
+  } catch (e) {
+    document.getElementById('msg').textContent = '连接电视失败，请确认手机和电视在同一 Wi-Fi';
+  }
+}
+</script>
+</body>
+</html>"""
+
         private const val CONSOLE_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>

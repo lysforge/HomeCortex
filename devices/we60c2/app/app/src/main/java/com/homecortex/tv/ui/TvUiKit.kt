@@ -21,12 +21,12 @@ import com.homecortex.tv.model.VodItem
  * HomeCortex TV 2.0 商业级影院设计系统（Apple TV+ / Infuse 极简暗色暖金风格）。
  */
 object TvUiKit {
-    const val COLOR_BG_DEEP = 0xFF0B0D12.toInt()
-    const val COLOR_SURFACE = 0xFF161922.toInt()
-    const val COLOR_GOLD = 0xFFE5A04B.toInt()
-    const val COLOR_GOLD_SOFT = 0x2AE5A04B
-    const val COLOR_TEXT_PRIMARY = 0xFFF3F5F8.toInt()
-    const val COLOR_TEXT_MUTED = 0xFF8E97AB.toInt()
+    const val COLOR_BG_DEEP = 0xFFF2F5FA.toInt()
+    const val COLOR_SURFACE = 0xFFFFFFFF.toInt()
+    const val COLOR_GOLD = 0xFF2563EB.toInt()
+    const val COLOR_GOLD_SOFT = 0x1F2563EB
+    const val COLOR_TEXT_PRIMARY = 0xFF151C28.toInt()
+    const val COLOR_TEXT_MUTED = 0xFF647084.toInt()
     const val COLOR_LIVE_RED = 0xFFEF4444.toInt()
 
     fun dp(ctx: Context, value: Int): Int =
@@ -46,23 +46,22 @@ object TvUiKit {
         }
     }
 
-    /** 极简顶栏导航胶囊：纯白底黑字聚焦，暖金微光选中态 */
     fun makeNavPill(ctx: Context, text: String, selected: Boolean = false, onClick: () -> Unit): TextView {
         return TextView(ctx).apply {
             this.text = text
             isSelected = selected
-            setTextColor(if (selected) COLOR_GOLD else Color.parseColor("#B6C0D2"))
+            setTextColor(if (selected) COLOR_GOLD else COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             setPadding(dp(ctx, 18), dp(ctx, 8), dp(ctx, 18), dp(ctx, 8))
             setBackgroundResource(R.drawable.bg_nav_pill)
             attachFocusScale(this, 1.05f) { focused ->
                 setTextColor(
                     when {
-                        focused -> Color.parseColor("#0B0D12")
+                        focused -> Color.WHITE
                         isSelected -> COLOR_GOLD
-                        else -> Color.parseColor("#B6C0D2")
+                        else -> COLOR_TEXT_PRIMARY
                     }
                 )
             }
@@ -70,21 +69,20 @@ object TvUiKit {
         }
     }
 
-    /** 影院风主/次胶囊 CTA 按钮（主按钮纯白高对比，次按钮半透明磨砂玻璃） */
     fun makeGlassCta(ctx: Context, text: String, primary: Boolean = false, onClick: () -> Unit): TextView {
         val defaultBg = GradientDrawable().apply {
-            setColor(if (primary) Color.parseColor("#F4F6F9") else Color.parseColor("#24FFFFFF"))
-            if (!primary) setStroke(dp(ctx, 1), Color.parseColor("#38FFFFFF"))
+            setColor(if (primary) COLOR_GOLD else Color.parseColor("#E6FFFFFF"))
+            if (!primary) setStroke(dp(ctx, 1), Color.parseColor("#CFD8E8"))
             cornerRadius = dp(ctx, 999).toFloat()
         }
         val focusBg = GradientDrawable().apply {
-            setColor(if (primary) COLOR_GOLD else Color.WHITE)
-            setStroke(dp(ctx, 2), Color.WHITE)
+            setColor(if (primary) Color.parseColor("#1D4ED8") else COLOR_GOLD)
+            setStroke(dp(ctx, 2), Color.parseColor("#93C5FD"))
             cornerRadius = dp(ctx, 999).toFloat()
         }
         return TextView(ctx).apply {
             this.text = text
-            setTextColor(if (primary) COLOR_BG_DEEP else Color.WHITE)
+            setTextColor(if (primary) Color.WHITE else COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -92,33 +90,32 @@ object TvUiKit {
             background = defaultBg
             attachFocusScale(this, 1.06f) { focused ->
                 background = if (focused) focusBg else defaultBg
-                setTextColor(if (focused || primary) COLOR_BG_DEEP else Color.WHITE)
+                setTextColor(if (focused || primary) Color.WHITE else COLOR_TEXT_PRIMARY)
             }
             setOnClickListener { onClick() }
         }
     }
 
-    /** 顶栏圆形极简图标按钮 */
     fun makeIconButton(ctx: Context, iconRes: Int, onClick: () -> Unit): ImageView {
         val normalBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#18FFFFFF"))
-            setStroke(dp(ctx, 1), Color.parseColor("#18FFFFFF"))
+            setColor(Color.parseColor("#EBFFFFFF"))
+            setStroke(dp(ctx, 1), Color.parseColor("#D6DFEE"))
         }
         val focusBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.WHITE)
+            setColor(COLOR_GOLD)
         }
         val pad = dp(ctx, 9)
         return ImageView(ctx).apply {
             setImageResource(iconRes)
-            setColorFilter(Color.parseColor("#DCE3EE"))
+            setColorFilter(Color.parseColor("#334155"))
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(pad, pad, pad, pad)
             background = normalBg
             attachFocusScale(this, 1.1f) { focused ->
                 background = if (focused) focusBg else normalBg
-                setColorFilter(if (focused) COLOR_BG_DEEP else Color.parseColor("#DCE3EE"))
+                setColorFilter(if (focused) Color.WHITE else Color.parseColor("#334155"))
             }
             setOnClickListener { onClick() }
         }
@@ -156,13 +153,13 @@ object TvUiKit {
     ): LinearLayout {
         val d = { v: Int -> dp(ctx, v) }
         val normalFrameBg = GradientDrawable().apply {
-            setColor(COLOR_SURFACE)
-            setStroke(d(1), Color.parseColor("#16FFFFFF"))
+            setColor(Color.parseColor("#E2E8F0"))
+            setStroke(d(1), Color.parseColor("#D6DFEE"))
             cornerRadius = d(12).toFloat()
         }
         val focusFrameBg = GradientDrawable().apply {
-            setColor(COLOR_SURFACE)
-            setStroke(d(3), Color.WHITE)
+            setColor(Color.WHITE)
+            setStroke(d(3), COLOR_GOLD)
             cornerRadius = d(12).toFloat()
         }
 
@@ -218,7 +215,7 @@ object TvUiKit {
 
         val titleTv = TextView(ctx).apply {
             text = item.title
-            setTextColor(Color.parseColor("#D8DEE9"))
+            setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
@@ -247,7 +244,7 @@ object TvUiKit {
 
             attachFocusScale(this, 1.06f) { focused ->
                 posterFrame.background = if (focused) focusFrameBg else normalFrameBg
-                titleTv.setTextColor(if (focused) Color.WHITE else Color.parseColor("#D8DEE9"))
+                titleTv.setTextColor(if (focused) COLOR_GOLD else COLOR_TEXT_PRIMARY)
                 onFocusChanged?.invoke(focused)
             }
             setOnClickListener { onClick() }
@@ -281,7 +278,7 @@ object TvUiKit {
                 orientation = LinearLayout.VERTICAL
                 addView(TextView(ctx).apply {
                     this.text = title
-                    setTextColor(Color.WHITE)
+                    setTextColor(COLOR_TEXT_PRIMARY)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
                     typeface = Typeface.DEFAULT_BOLD
                 })

@@ -47,17 +47,18 @@ class CastActivity : AppCompatActivity() {
             val outerRing = View(this@CastActivity).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#14E5A04B"))
-                    setStroke(d(1), Color.parseColor("#33E5A04B"))
+                    setColor(Color.parseColor("#1A2563EB"))
+                    setStroke(d(1), Color.parseColor("#442563EB"))
                 }
             }
             val core = ImageView(this@CastActivity).apply {
                 setImageResource(R.drawable.ic_cast_airplay)
+                setColorFilter(TvUiKit.COLOR_GOLD)
                 setPadding(d(26), d(26), d(26), d(26))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#181C26"))
-                    setStroke(d(2), Color.parseColor("#E5A04B"))
+                    setColor(Color.WHITE)
+                    setStroke(d(2), TvUiKit.COLOR_GOLD)
                 }
             }
             addView(outerRing, FrameLayout.LayoutParams(d(146), d(146), Gravity.CENTER))
@@ -68,7 +69,7 @@ class CastActivity : AppCompatActivity() {
         stage.addView(
             TextView(this).apply {
                 text = castName
-                setTextColor(Color.WHITE)
+                setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
@@ -100,19 +101,19 @@ class CastActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(d(24), d(20), d(24), d(20))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#171B28"))
-                setStroke(d(1), Color.parseColor("#1FFFFFFF"))
+                setColor(Color.parseColor("#F5FFFFFF"))
+                setStroke(d(1), Color.parseColor("#D8E1EE"))
                 cornerRadius = d(18).toFloat()
             }
             addView(TextView(this@CastActivity).apply {
                 text = title
-                setTextColor(Color.WHITE)
+                setTextColor(TvUiKit.COLOR_TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 typeface = Typeface.DEFAULT_BOLD
             })
             addView(TextView(this@CastActivity).apply {
                 text = body
-                setTextColor(Color.parseColor("#9BA3B7"))
+                setTextColor(TvUiKit.COLOR_TEXT_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setLineSpacing(d(4).toFloat(), 1.2f)
                 setPadding(0, d(8), 0, 0)

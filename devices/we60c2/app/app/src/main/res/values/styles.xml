@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.HomeCortexTV" parent="Theme.AppCompat.NoActionBar">
+    <style name="Theme.HomeCortexTV" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="android:windowBackground">@color/bg_deep</item>
         <item name="android:windowFullscreen">true</item>
         <item name="android:colorPrimary">@color/accent_cyan</item>
         <item name="android:colorAccent">@color/accent_cyan</item>
         <item name="android:textColor">@color/text_primary</item>
+    </style>
+
+    <style name="Theme.HomeCortexTV.Player" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:colorPrimary">@color/accent_cyan</item>
+        <item name="android:colorAccent">@color/accent_cyan</item>
+        <item name="android:textColor">#FFFFFFFF</item>
     </style>
 </resources>
