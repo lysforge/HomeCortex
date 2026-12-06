@@ -5,7 +5,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/../app" && pwd)"
 
-JDK_HOME="${JAVA_HOME:-$(find "$HOME/.jdks" -maxdepth 3 -name "Home" -type d 2>/dev/null | grep -i "jdk-17" | head -n 1)}"
+JDK_HOME="${JAVA_HOME:-}"
+if [ -z "$JDK_HOME" ] || [ ! -x "$JDK_HOME/bin/java" ]; then
+  JDK_HOME="$(find "$HOME/.jdks" "$HOME/.sdkman/candidates/java" -maxdepth 4 -name "Home" -type d 2>/dev/null | grep -i "17" | head -n 1 || true)"
+fi
+if [ -z "$JDK_HOME" ] || [ ! -x "$JDK_HOME/bin/java" ]; then
+  JDK_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)" 2>/dev/null || command -v java)")" 2>/dev/null || true)"
+fi
 ANDROID_SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 GRADLE_BIN="${GRADLE_BIN:-$HOME/.gradle-dist/gradle-8.7/bin/gradle}"
 

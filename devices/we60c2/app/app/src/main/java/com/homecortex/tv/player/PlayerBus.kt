@@ -124,16 +124,41 @@ object PlayerBus {
     fun setVolumePercent(context: Context, percent: Int): Int {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 50
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val target = ((percent.coerceIn(0, 100) / 100f) * max).toInt().coerceIn(0, max)
+        val clamped = percent.coerceIn(0, 100)
+        val target = Math.round((clamped / 100f) * max).coerceIn(0, max)
+        if (target > 0) {
+            try {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) {
+            }
+        }
         am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
-        val actual = ((target * 100f) / max).toInt()
+        val actual = Math.round((target * 100f) / max).coerceIn(0, 100)
         updateState { it.copy(volume = actual) }
         return actual
     }
 
     fun adjustVolume(context: Context, deltaPercent: Int): Int {
-        val cur = getVolumePercent(context)
-        return setVolumePercent(context, (cur + deltaPercent).coerceIn(0, 100))
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 50
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curLevel = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val stepRaw = Math.round((deltaPercent / 100f) * max)
+        val step = when {
+            deltaPercent > 0 -> stepRaw.coerceAtLeast(1)
+            deltaPercent < 0 -> stepRaw.coerceAtMost(-1)
+            else -> 0
+        }
+        val targetLevel = (curLevel + step).coerceIn(0, max)
+        if (targetLevel > 0) {
+            try {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) {
+            }
+        }
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetLevel, AudioManager.FLAG_SHOW_UI)
+        val actual = Math.round((targetLevel * 100f) / max).coerceIn(0, 100)
+        updateState { it.copy(volume = actual) }
+        return actual
     }
 
     fun setMute(context: Context, mute: Boolean) {

@@ -85,8 +85,9 @@ def _build_instructions(ctx: AgentContext, extra_note: str = "") -> str:
     parts.append(
         "[核心能力规则]\n"
         "- 当用户让你记住某人的声音、查看记住谁了、或删除某人声纹时，必须调用 enroll_voiceprint 工具（本人说记住我的声音用 use_next_turn=false；转述让下一个人来说用 use_next_turn=true），绝不能只嘴上答应不调工具。\n"
-        "- 当用户说单曲循环、循环播放、列表连播、下一首、下一集、上一首时，如果是音箱音乐调用 control_speaker/play_music；如果是在控制电视播放则调用 control_tv，绝不能只嘴上答应。\n"
-        "- 当用户想在电视上看直播（如 CCTV-1、湖南卫视、少儿频道）、看电影/电视剧/动画片（如电视上放小猪佩奇、看流浪地球）、或操控电视暂停/快进/换台/调电视音量/打开投屏/关电视时，必须调用 play_tv 或 control_tv 工具；如果说话人是小朋友且想看动画片，category_hint 优先传 kids。\n"
+        "- 音箱自身 vs 客厅电视严格区分：控制小爱音箱音乐/音箱音量时调用 play_music / control_speaker；凡是提到「电视/客厅电视/频道/央视/卫视/剧/电影/动画片/换台/电视声音/电视音量/投屏/关电视」或当前客厅电视正在播放且用户说「声音大一点/小一点/静音/暂停/继续/快进/下一集」时，必须调用 play_tv 或 control_tv 工具！\n"
+        "- 铁律：严禁在没有实际调用工具的情况下口头声称「已经调大音量」「已经切到CCTV-1」「已经开始播放」——必须先调用对应工具，拿到返回结果后再简短确认。\n"
+        "- 防误触发：如果听到的内容断断续续、毫无逻辑、明显是电视里的台词或环境背景杂音（不是在对你下指令），绝不要乱切台或乱调音量，直接调用 end_conversation 静默结束对话。\n"
         "- 语音播报自然温暖、有情绪起伏、简洁口语化，严禁输出任何星号/井号/列表/括号动作。"
     )
     return "\n\n".join(parts)
@@ -734,6 +735,10 @@ class DeviceSession:
                 device_name=device_name,
                 speaker=self.current_speaker_name or "",
             )
+            # 电视开始播放或执行操控后，回复完确认语立即结束连续监听，防止电视出声串进音箱麦克风导致乱切台/自言自语
+            action = str(tv_args.get("action") or "").strip().lower()
+            if res.get("ok") and (cmd in ("play_live", "play_vod", "play_url") or (cmd == "control" and action != "status")):
+                self.should_end = True
             return json.dumps(res, ensure_ascii=False)
 
         result = await execute_tool(

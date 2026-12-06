@@ -58,8 +58,8 @@ class TvHubApp:
         self.store = HubStore(cfg.db_path)
         self.crawler = SourceCrawler(cfg, self.store)
         self.notifier = BoxNotifier(cfg)
-        self.probe = HealthProbeEngine(cfg, self.store, self.crawler, notifier=self.notifier)
         self.vod = VodAggregator(cfg, self.store)
+        self.probe = HealthProbeEngine(cfg, self.store, self.crawler, notifier=self.notifier, vod_aggregator=self.vod)
         self.http_session = None
         self._limiter = _SimpleRateLimiter(max_requests=240, window_sec=60.0)
         self._bg_tasks: list[asyncio.Task[Any]] = []
@@ -112,6 +112,8 @@ class TvHubApp:
         ids = request.query.get("ids", "")
         t = request.query.get("t", "")
         pg = request.query.get("pg", "1")
+        area = request.query.get("area", "")
+        year = request.query.get("year", "")
         public_base = self._public_base_for_request(request)
 
         assert self.http_session is not None
@@ -122,6 +124,8 @@ class TvHubApp:
             ids=ids,
             t=t,
             pg=pg,
+            area=area,
+            year=year,
             public_base=public_base,
         )
         return web.json_response(payload)
@@ -382,6 +386,14 @@ class TvHubApp:
             self.vod.clear_cache()
             return web.json_response({"ok": True, "message": "已清空点播查询缓存"})
 
+        if action == "prewarm-catalog":
+            if wait:
+                res = await self.vod.prewarm_catalog(self.http_session)
+                self.vod.clear_cache()
+                return web.json_response({"ok": True, "result": res})
+            asyncio.create_task(self._safe_bg_run("manual_prewarm", self.vod.prewarm_catalog))
+            return web.json_response({"ok": True, "message": "已启动片库全分类预热"})
+
         return web.json_response({"ok": False, "message": f"未知动作: {action}"}, status=404)
 
     async def _safe_bg_run(self, label: str, coro_fn: Any) -> None:
@@ -442,6 +454,7 @@ class TvHubApp:
         app.router.add_get("/tv/vod/{key}/api.php/provide/vod", self.handle_tv_vod)
         app.router.add_get("/tv/live/{key}/live.m3u", self.handle_tv_live)
         app.router.add_get("/tv/public-live.m3u", self.handle_public_live_compat)
+        app.router.add_get("/tv/play.m3u8", self.handle_m3u8_proxy)
         app.router.add_get("/tv/m3u8", self.handle_m3u8_proxy)
 
         # 管理控制面 API

@@ -76,6 +76,40 @@ CREATE TABLE IF NOT EXISTS live_streams (
 CREATE INDEX IF NOT EXISTS idx_live_streams_norm
     ON live_streams(enabled, status, norm_name, latency_ms ASC);
 
+CREATE TABLE IF NOT EXISTS vod_source_categories (
+    source_id INTEGER NOT NULL,
+    upstream_type_id TEXT NOT NULL,
+    upstream_type_name TEXT NOT NULL,
+    std_cat_id INTEGER NOT NULL,
+    parent_cat_id INTEGER NOT NULL,
+    PRIMARY KEY (source_id, upstream_type_id),
+    FOREIGN KEY (source_id) REFERENCES vod_sources(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_vod_src_cat_std
+    ON vod_source_categories(std_cat_id, parent_cat_id, source_id);
+
+CREATE TABLE IF NOT EXISTS vod_catalog (
+    vod_id INTEGER PRIMARY KEY,
+    merge_key TEXT NOT NULL,
+    vod_name TEXT NOT NULL,
+    std_cat_id INTEGER NOT NULL,
+    parent_cat_id INTEGER NOT NULL,
+    area TEXT NOT NULL DEFAULT '',
+    year TEXT NOT NULL DEFAULT '',
+    remarks TEXT NOT NULL DEFAULT '',
+    lines_count INTEGER NOT NULL DEFAULT 1,
+    rank_score REAL NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vod_catalog_browse
+    ON vod_catalog(parent_cat_id, std_cat_id, updated_at DESC, rank_score DESC);
+
+CREATE INDEX IF NOT EXISTS idx_vod_catalog_year
+    ON vod_catalog(year, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS vod_item_cache (
     vod_id INTEGER PRIMARY KEY,
     merge_key TEXT NOT NULL,
@@ -436,6 +470,149 @@ class HubStore:
             )
             return cur.rowcount
 
+    # -------------------- VOD Source Categories & Catalog Index --------------------
+
+    def replace_source_categories(self, source_id: int, mappings: list[tuple[str, str, int, int]]) -> None:
+        with self._tx() as cur:
+            cur.execute("DELETE FROM vod_source_categories WHERE source_id = ?", (source_id,))
+            for up_tid, up_name, std_id, parent_id in mappings:
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO vod_source_categories(
+                        source_id, upstream_type_id, upstream_type_name, std_cat_id, parent_cat_id
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (source_id, str(up_tid), up_name[:60], int(std_id), int(parent_id)),
+                )
+
+    def get_upstream_type_ids(self, source_id: int, filter_cat_id: int) -> list[str]:
+        """将标准分类 ID（父分类如 1/2/3 或子分类如 101/201/301）映射为该上游站点的真实 type_id 列表。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT upstream_type_id
+                FROM vod_source_categories
+                WHERE source_id = ? AND (std_cat_id = ? OR parent_cat_id = ?)
+                ORDER BY CASE WHEN std_cat_id = ? THEN 0 ELSE 1 END, upstream_type_id ASC
+                LIMIT 6
+                """,
+                (source_id, filter_cat_id, filter_cat_id, filter_cat_id),
+            ).fetchall()
+        return [str(r["upstream_type_id"]) for r in rows]
+
+    def upsert_vod_catalog_items(self, items: list[dict[str, Any]], parent_map: dict[int, int]) -> int:
+        """将聚合好的多线路影片写入持久化片库索引（支持按分类/地区/年份毫秒级筛选）。"""
+        if not items:
+            return 0
+        now = time.time()
+        count = 0
+        with self._tx() as cur:
+            for item in items:
+                vod_id = int(item["vod_id"])
+                merge_key = str(item.get("_merge_key") or item.get("vod_name") or vod_id)
+                std_cat_id = int(item.get("type_id") or 106)
+                parent_cat_id = int(parent_map.get(std_cat_id, 0) or std_cat_id)
+                lines_cnt = len(str(item.get("vod_play_from") or "").split("$$$")) if item.get("vod_play_from") else 1
+                rank_score = float(item.get("_rank") or lines_cnt * 10.0)
+                clean_item = {k: v for k, v in item.items() if not k.startswith("_")}
+                cur.execute(
+                    """
+                    INSERT INTO vod_catalog(
+                        vod_id, merge_key, vod_name, std_cat_id, parent_cat_id,
+                        area, year, remarks, lines_count, rank_score, payload_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(vod_id) DO UPDATE SET
+                        vod_name = excluded.vod_name,
+                        std_cat_id = excluded.std_cat_id,
+                        parent_cat_id = excluded.parent_cat_id,
+                        area = CASE WHEN excluded.area != '' THEN excluded.area ELSE vod_catalog.area END,
+                        year = CASE WHEN excluded.year != '' THEN excluded.year ELSE vod_catalog.year END,
+                        remarks = CASE WHEN excluded.remarks != '' THEN excluded.remarks ELSE vod_catalog.remarks END,
+                        lines_count = MAX(vod_catalog.lines_count, excluded.lines_count),
+                        rank_score = MAX(vod_catalog.rank_score, excluded.rank_score),
+                        payload_json = CASE
+                            WHEN excluded.lines_count >= vod_catalog.lines_count THEN excluded.payload_json
+                            ELSE vod_catalog.payload_json
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        vod_id,
+                        merge_key,
+                        str(item.get("vod_name") or "")[:160],
+                        std_cat_id,
+                        parent_cat_id,
+                        str(item.get("vod_area") or "")[:60],
+                        str(item.get("vod_year") or "")[:8],
+                        str(item.get("vod_remarks") or "")[:80],
+                        lines_cnt,
+                        rank_score,
+                        json.dumps(clean_item, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                count += 1
+            # 维持片库上限 6000 部最新热片，防止无限膨胀
+            cur.execute(
+                "DELETE FROM vod_catalog WHERE vod_id NOT IN (SELECT vod_id FROM vod_catalog ORDER BY updated_at DESC LIMIT 6000)"
+            )
+        return count
+
+    def query_vod_catalog(
+        self,
+        *,
+        cat_id: Optional[int] = None,
+        area_terms: Optional[list[str]] = None,
+        year: str = "",
+        page: int = 1,
+        page_size: int = 24,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """从持久化 SQLite 片库按分类/地区/年份毫秒级分页查询。"""
+        where = ["1=1"]
+        args: list[Any] = []
+        if cat_id is not None and cat_id > 0:
+            where.append("(std_cat_id = ? OR parent_cat_id = ?)")
+            args.extend([cat_id, cat_id])
+        if area_terms:
+            or_parts = []
+            for term in area_terms:
+                or_parts.append("LOWER(area) LIKE ?")
+                args.append(f"%{term.lower()}%")
+            where.append("(" + " OR ".join(or_parts) + ")")
+        if year and year not in ("全部", "全部年份"):
+            if year == "更早":
+                where.append("(CAST(SUBSTR(year, 1, 4) AS INTEGER) BETWEEN 1950 AND 2020)")
+            else:
+                where.append("year LIKE ?")
+                args.append(f"{year[:4]}%")
+
+        where_sql = " AND ".join(where)
+        offset = max(0, (page - 1) * page_size)
+        with self._lock:
+            total = int(self._conn.execute(f"SELECT COUNT(*) FROM vod_catalog WHERE {where_sql}", args).fetchone()[0])
+            rows = self._conn.execute(
+                f"""
+                SELECT payload_json
+                FROM vod_catalog
+                WHERE {where_sql}
+                ORDER BY lines_count DESC, updated_at DESC, rank_score DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*args, page_size, offset],
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                out.append(json.loads(r["payload_json"]))
+            except Exception:
+                continue
+        return out, total
+
+    def vod_catalog_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM vod_catalog").fetchone()
+            return int(row[0]) if row else 0
+
     # -------------------- VOD Item Cache --------------------
 
     def put_vod_items(self, items: list[dict[str, Any]], ttl_sec: int = 86400) -> None:
@@ -555,4 +732,5 @@ class HubStore:
             "live_channels_healthy": live_channels,
             "live_snapshot_channels": int(self.get_meta("live_snapshot_channels", "0") or 0),
             "live_snapshot_updated_at": float(self.get_meta("live_snapshot_updated_at", "0") or 0.0),
+            "vod_catalog_total": self.vod_catalog_count(),
         }

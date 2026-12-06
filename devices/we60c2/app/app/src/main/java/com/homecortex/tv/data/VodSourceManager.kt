@@ -1,5 +1,6 @@
 package com.homecortex.tv.data
 
+import android.content.Context
 import android.util.Log
 import com.homecortex.tv.model.Episode
 import com.homecortex.tv.model.VodCategory
@@ -21,11 +22,14 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
+import java.io.File
 import java.io.StringReader
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 data class TvBoxImportResult(
@@ -57,14 +61,16 @@ data class BrowsePageResult(
  * - Fast channel-race voice search returning the first strong playable hit in ~1 second.
  */
 class VodSourceManager(
+    private val context: Context,
     private val configStore: ConfigStore,
     private val http: OkHttpClient
 ) {
     private val videoExts = setOf("mp4", "mkv", "avi", "mov", "flv", "ts", "m3u8", "webm", "rmvb", "wmv")
     private val blockedCatKeywords = listOf("伦理", "福利", "里番", "写真", "擦边", "成人", "午夜", "美女", "情色", "av")
 
+    private val diskCacheDir = File(context.cacheDir, "vod_disk_cache").apply { mkdirs() }
     private val healthMap = ConcurrentHashMap<String, SourceHealth>()
-    private val pageCache = ConcurrentHashMap<String, Pair<Long, List<VodItem>>>()
+    private val pageCache = ConcurrentHashMap<String, Pair<Long, Pair<List<VodItem>, Int>>>()
     private val probeMutex = Mutex()
 
     @Volatile
@@ -167,6 +173,41 @@ class VodSourceManager(
         lastFullProbeAt = 0L
         healthMap.clear()
         pageCache.clear()
+    }
+
+    private fun diskCacheFile(cacheKey: String): File {
+        val digest = MessageDigest.getInstance("SHA-1").digest(cacheKey.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }.take(24)
+        return File(diskCacheDir, "$hex.json")
+    }
+
+    fun readDiskShelf(cacheKey: String, maxAgeMs: Long = 12 * 3600_000L): List<VodItem> {
+        return try {
+            val f = diskCacheFile(cacheKey)
+            if (!f.exists()) return emptyList()
+            if (System.currentTimeMillis() - f.lastModified() > maxAgeMs) return emptyList()
+            val arr = JSONArray(f.readText(Charsets.UTF_8))
+            val out = mutableListOf<VodItem>()
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { out.add(VodItem.fromFullJson(it)) }
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun writeDiskShelf(cacheKey: String, items: List<VodItem>) {
+        if (items.isEmpty()) return
+        try {
+            val arr = JSONArray()
+            items.take(30).forEach { arr.put(it.toFullJson()) }
+            val f = diskCacheFile(cacheKey)
+            val tmp = File(diskCacheDir, "${f.name}.tmp")
+            tmp.writeText(arr.toString(), Charsets.UTF_8)
+            tmp.renameTo(f)
+        } catch (_: Exception) {
+        }
     }
 
     private fun probeSingleSource(src: VodSource, cleanUrl: String): SourceHealth {
@@ -288,8 +329,8 @@ class VodSourceManager(
     }
 
     /**
-     * Fast single-source browse with server-side category ID (`typeId`), optional area & year filters,
-     * automatic multi-page top-up when filters narrow results, and 5-minute in-memory cache.
+     * Fast single-source browse with server-side category ID (`typeId`), server-side + local area & year filters,
+     * automatic multi-page top-up when filters narrow results, and L1 memory + L2 disk cache.
      */
     suspend fun browseFiltered(
         health: SourceHealth,
@@ -299,31 +340,23 @@ class VodSourceManager(
         page: Int = 1,
         fallbackSubIds: List<String> = emptyList()
     ): BrowsePageResult = withContext(Dispatchers.IO) {
-        val hasLocalFilter = (area != "全部" && area.isNotBlank()) || (year != "全部" && year.isNotBlank())
-        val pagesToFetch = if (hasLocalFilter && page == 1) listOf(1, 2, 3) else listOf(page)
+        val cleanArea = if (area == "全部" || area == "全部地区") "" else area.trim()
+        val cleanYear = if (year == "全部" || year == "全部年份") "" else year.trim()
 
-        val fetched = coroutineScope {
-            pagesToFetch.map { pg ->
-                async(Dispatchers.IO) {
-                    fetchPageCached(health, typeId, pg)
-                }
-            }.awaitAll()
-        }
+        // Directly pass area & year to server (HomeCortex tv-source-hub resolves them in <30ms from SQLite index!)
+        val (firstItems, firstPageCount) = fetchPageCached(health, typeId, page, cleanArea, cleanYear)
+        var combined = firstItems.distinctBy { it.id + ":" + it.title }
+        var maxPages = firstPageCount
 
-        var combined = fetched.flatMap { it.first }.distinctBy { it.id + ":" + it.title }
-        var maxPages = fetched.maxOfOrNull { it.second } ?: page
-
-        // Many Apple CMS v10 sites (e.g. ffzy.tv) return 0 items on parent container type_ids (e.g. t=1/2/4);
-        // automatically fan out to the top leaf sub-categories in parallel so "全部" is always rich & fast!
+        // Fallback for non-hub Apple CMS v10 sites that return 0 items on parent container type_ids
         if (combined.isEmpty() && fallbackSubIds.isNotEmpty()) {
             val subFetched = coroutineScope {
                 fallbackSubIds.take(3).map { subId ->
                     async(Dispatchers.IO) {
-                        fetchPageCached(health, subId, page)
+                        fetchPageCached(health, subId, page, cleanArea, cleanYear)
                     }
                 }.awaitAll()
             }
-            // Interleave items across sub-categories for variety
             val buckets = subFetched.map { it.first }
             val interleaved = mutableListOf<VodItem>()
             val maxLen = buckets.maxOfOrNull { it.size } ?: 0
@@ -339,32 +372,50 @@ class VodSourceManager(
         val filtered = combined.filter { item ->
             !isBlockedCategory(item.category) && matchesArea(item, area) && matchesYear(item, year)
         }
-        val lastPg = pagesToFetch.last()
+        if (page == 1 && filtered.isNotEmpty()) {
+            writeDiskShelf("browse:${health.cleanUrl}:$typeId:$cleanArea:$cleanYear", filtered)
+        }
         BrowsePageResult(
             items = filtered,
             pageCount = maxPages,
             source = health.source,
-            hasMore = lastPg < maxPages
+            hasMore = page < maxPages
         )
     }
 
-    private fun fetchPageCached(health: SourceHealth, typeId: String, page: Int): Pair<List<VodItem>, Int> {
-        val key = "${health.cleanUrl}|$typeId|$page"
+    private fun fetchPageCached(
+        health: SourceHealth,
+        typeId: String,
+        page: Int,
+        area: String = "",
+        year: String = ""
+    ): Pair<List<VodItem>, Int> {
+        val key = "${health.cleanUrl}|$typeId|$area|$year|$page"
         val now = System.currentTimeMillis()
-        pageCache[key]?.let { (ts, list) ->
-            if (now - ts < 5 * 60_000L) return list to (page + 1)
+        pageCache[key]?.let { (ts, pair) ->
+            if (now - ts < 10 * 60_000L) return pair
         }
         val (items, pageCount) = when (health.source.type) {
             "cms_xml" -> fetchCmsXml(health.source, health.cleanUrl, keyword = "", typeId = typeId, page = page, pageSize = 24) to (page + 1)
             "alist" -> searchAlist(health.source, "") to 1
             "emby", "jellyfin" -> searchEmby(health.source, "") to 1
             "webdav" -> listWebDav(health.source, "") to 1
-            else -> fetchCmsJsonWithMeta(health.source, health.cleanUrl, keyword = "", typeId = typeId, page = page, pageSize = 24)
+            else -> fetchCmsJsonWithMeta(
+                health.source,
+                health.cleanUrl,
+                keyword = "",
+                typeId = typeId,
+                page = page,
+                pageSize = 24,
+                area = area,
+                year = year
+            )
         }
+        val pair = items to pageCount
         if (items.isNotEmpty()) {
-            pageCache[key] = now to items
+            pageCache[key] = now to pair
         }
-        return items to pageCount
+        return pair
     }
 
     private fun matchesArea(item: VodItem, area: String): Boolean {
@@ -394,14 +445,29 @@ class VodSourceManager(
     }
 
     /**
-     * Quick home poster shelf: uses ONLY the fastest alive source (~0.6s!).
+     * Quick home poster shelf with instant disk-cache fallback + live refresh.
      */
     suspend fun browseLatest(categoryKeyword: String = "", limitPerSource: Int = 16): List<VodItem> =
         withContext(Dispatchers.IO) {
             val alive = ensureProbed()
             val primary = alive.firstOrNull() ?: return@withContext emptyList()
             val res = browseFiltered(primary, typeId = "", page = 1)
-            res.items.take(limitPerSource)
+            val list = res.items.take(limitPerSource)
+            if (list.isNotEmpty()) writeDiskShelf("home:latest", list)
+            list
+        }
+
+    suspend fun browseSectionShelf(section: String, limit: Int = 14): List<VodItem> =
+        withContext(Dispatchers.IO) {
+            val alive = ensureProbed()
+            val primary = alive.firstOrNull() ?: return@withContext emptyList()
+            val cats = categoriesForSection(primary, section)
+            val mainId = cats.firstOrNull()?.id.orEmpty()
+            val fallbackSubs = cats.drop(1).map { it.id }
+            val res = browseFiltered(primary, typeId = mainId, page = 1, fallbackSubIds = fallbackSubs)
+            val list = res.items.take(limit)
+            if (list.isNotEmpty()) writeDiskShelf("home:$section", list)
+            list
         }
 
     /**
@@ -596,14 +662,18 @@ class VodSourceManager(
         keyword: String,
         typeId: String,
         page: Int,
-        pageSize: Int
+        pageSize: Int,
+        area: String = "",
+        year: String = ""
     ): Pair<List<VodItem>, Int> {
         val sep = if (cleanUrl.contains('?')) '&' else '?'
         val sb = StringBuilder(cleanUrl).append(sep).append("ac=detail&pg=").append(page)
         if (keyword.isNotBlank()) {
             sb.append("&wd=").append(URLEncoder.encode(keyword, "UTF-8"))
-        } else if (typeId.isNotBlank()) {
-            sb.append("&t=").append(URLEncoder.encode(typeId, "UTF-8"))
+        } else {
+            if (typeId.isNotBlank()) sb.append("&t=").append(URLEncoder.encode(typeId, "UTF-8"))
+            if (area.isNotBlank()) sb.append("&area=").append(URLEncoder.encode(area, "UTF-8"))
+            if (year.isNotBlank()) sb.append("&year=").append(URLEncoder.encode(year, "UTF-8"))
         }
         val body = fetchText(sb.toString()) ?: return emptyList<VodItem>() to 1
         if (!body.trimStart().startsWith("{")) return emptyList<VodItem>() to 1
@@ -791,8 +861,8 @@ class VodSourceManager(
     private fun isDirectPlayableStreamUrl(url: String): Boolean {
         val u = url.trim().lowercase()
         if (!u.startsWith("http://") && !u.startsWith("https://")) return false
-        // Reject official website HTML pages (require VIP/web parser, not playable in ExoPlayer)
-        if (u.contains(".html") || u.contains(".htm") || u.contains(".shtml")) return false
+        // Reject official website HTML pages and /share/ wrappers
+        if (u.contains(".html") || u.contains(".htm") || u.contains(".shtml") || u.contains("/share/") || u.contains("/vodplay/")) return false
         val webHosts = listOf("v.qq.com", "iqiyi.com", "youku.com", "mgtv.com", "bilibili.com", "sohu.com", "le.com", "ixigua.com")
         if (webHosts.any { u.contains(it) }) return false
         return u.contains(".m3u8") || u.contains(".mp4") || u.contains(".mkv") ||

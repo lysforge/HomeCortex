@@ -58,9 +58,11 @@ class SettingsActivity : AppCompatActivity() {
                 }
                 Unit
             },
-            "清空观看记录" to {
+            "清空本地缓存与观看记录" to {
                 File(filesDir, "history.json").delete()
-                Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
+                File(cacheDir, "vod_disk_cache").deleteRecursively()
+                HomeCortexApp.instance.vodManager.invalidateProbe()
+                Toast.makeText(this, "已清空本地缓存与观看记录", Toast.LENGTH_SHORT).show()
             },
             "Wi-Fi 网络" to {
                 try {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -11,9 +12,14 @@ import aiohttp
 
 from .net import safe_fetch_text
 
+# L3 轻量 M3U8 文本短缓存: target_url -> (expires_at, cleaned_text, removed_count)
+_M3U8_CACHE: dict[str, tuple[float, str, int]] = {}
+_M3U8_CACHE_TTL = 300.0
+
 _ATTR_URI_RE = re.compile(r'URI="([^"]+)"')
 _EXTINF_DUR_RE = re.compile(r"#EXTINF:([0-9]+(?:\.[0-9]+)?)")
 _BANDWIDTH_RE = re.compile(r"BANDWIDTH=(\d+)")
+_RESOLUTION_RE = re.compile(r"RESOLUTION=(\d+)x(\d+)", re.IGNORECASE)
 
 # 明显广告路径关键词（保守列表，避免误杀正片）
 _AD_URL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -39,25 +45,30 @@ def _rewrite_tag_uri(line: str, base_url: str) -> str:
 
 
 def extract_best_variant_url(content: str, base_url: str) -> Optional[str]:
-    """若是 HLS Master Playlist，提取带宽最高的子播放列表绝对 URL；否则返回 None。"""
+    """若是 HLS Master Playlist，按 (分辨率高×宽, 带宽) 综合提取最高画质子播放列表绝对 URL；否则返回 None。"""
     if "#EXT-X-STREAM-INF" not in content:
         return None
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-    best_bw = -1
+    best_rank: tuple[int, int, int] = (-1, -1, -1)
     best_url: Optional[str] = None
-    pending_bw: Optional[int] = None
+    pending_rank: Optional[tuple[int, int, int]] = None
 
     for line in lines:
         if line.startswith("#EXT-X-STREAM-INF"):
-            m = _BANDWIDTH_RE.search(line)
-            pending_bw = int(m.group(1)) if m else 0
+            mb = _BANDWIDTH_RE.search(line)
+            mr = _RESOLUTION_RE.search(line)
+            bw = int(mb.group(1)) if mb else 0
+            w = int(mr.group(1)) if mr else 0
+            h = int(mr.group(2)) if mr else 0
+            # 优先高分辨率（4K > 1080P > 720P），同分辨率或未标注分辨率时按最高码率
+            pending_rank = (h, w, bw)
             continue
-        if pending_bw is not None and not line.startswith("#"):
+        if pending_rank is not None and not line.startswith("#"):
             abs_url = urljoin(base_url, line)
-            if pending_bw > best_bw:
-                best_bw = pending_bw
+            if pending_rank > best_rank:
+                best_rank = pending_rank
                 best_url = abs_url
-            pending_bw = None
+            pending_rank = None
 
     return best_url
 
@@ -202,6 +213,17 @@ def clean_m3u8_media_playlist(content: str, base_url: str) -> tuple[str, int]:
     return "\n".join(out_lines) + "\n", removed_count
 
 
+def extract_first_segment_url(cleaned_m3u8: str) -> Optional[str]:
+    """从已绝对化的 Media Playlist 中提取首个视频分片 URL（用于 4 级真流可播探活）。"""
+    for raw in cleaned_m3u8.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(("http://", "https://")):
+            return line
+    return None
+
+
 async def fetch_and_clean_m3u8(
     session: aiohttp.ClientSession,
     target_url: str,
@@ -209,7 +231,12 @@ async def fetch_and_clean_m3u8(
     allow_private: bool = False,
     timeout_sec: float = 8.0,
 ) -> tuple[str, int]:
-    """拉取上游 M3U8 文本（支持最多 3 层 Master Playlist 跳转），清洗广告并返回重写后的文本。"""
+    """拉取上游 M3U8 文本（支持最多 3 层 Master Playlist 跳转 + 5 分钟轻量文本缓存），清洗广告并返回重写后的文本。"""
+    now = time.monotonic()
+    cached = _M3U8_CACHE.get(target_url)
+    if cached and cached[0] > now:
+        return cached[1], cached[2]
+
     current_url = target_url
     for _ in range(3):
         status, final_url, _, text = await safe_fetch_text(
@@ -228,6 +255,14 @@ async def fetch_and_clean_m3u8(
         if variant:
             current_url = variant
             continue
-        return clean_m3u8_media_playlist(text, final_url)
+        cleaned, removed = clean_m3u8_media_playlist(text, final_url)
+        if len(_M3U8_CACHE) > 256:
+            expired = [k for k, (exp, _, _) in _M3U8_CACHE.items() if exp <= now]
+            for k in expired:
+                _M3U8_CACHE.pop(k, None)
+            if len(_M3U8_CACHE) > 256:
+                _M3U8_CACHE.clear()
+        _M3U8_CACHE[target_url] = (now + _M3U8_CACHE_TTL, cleaned, removed)
+        return cleaned, removed
 
     raise ValueError("M3U8 嵌套层级过深")

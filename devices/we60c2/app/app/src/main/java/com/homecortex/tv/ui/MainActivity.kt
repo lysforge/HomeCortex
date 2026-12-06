@@ -19,10 +19,12 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.bumptech.glide.Glide
+import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.homecortex.tv.HomeCortexApp
 import com.homecortex.tv.R
 import com.homecortex.tv.agent.CloudAgentService
 import com.homecortex.tv.model.LiveChannel
+import com.homecortex.tv.model.VodItem
 import com.homecortex.tv.player.PlayRequest
 import com.homecortex.tv.player.PlayerBus
 import kotlinx.coroutines.CoroutineScope
@@ -34,36 +36,51 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Ultra-clean minimalist TV home screen designed for effortless use by both adults and kids.
- * No brand names, no marketing slogans, no duplicate menus, no technical diagnostics.
+ * HomeCortex TV 2.0 — Apple TV / Infuse 极简影院风大屏首页：
+ * - 极简单行顶栏导航（首页 · 看电视 · 电影 · 电视剧 · 动画片 · 投屏）
+ * - 首屏沉浸式 Hero 电影焦点横幅（随下方海报焦点动态平滑联动预览）
+ * - 磁盘缓存 0.05s 秒开渲染，后台静默刷新最新片单与直播频道
  */
 class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + Job())
     private val handler = Handler(Looper.getMainLooper())
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.CHINA)
-    private val dateFmt = SimpleDateFormat("M月d日 EEEE", Locale.CHINA)
 
     private lateinit var clockText: TextView
-    private lateinit var dateText: TextView
     private lateinit var resumeBar: LinearLayout
     private lateinit var resumeBtn: TextView
+    private lateinit var firstFocusTarget: View
+
+    // Hero Banner Views
+    private lateinit var heroBgImg: ImageView
+    private lateinit var heroTagTv: TextView
+    private lateinit var heroTitleTv: TextView
+    private lateinit var heroDescTv: TextView
+    private lateinit var heroPlayBtn: TextView
+    private lateinit var heroDetailBtn: TextView
+    private var currentHeroItem: VodItem? = null
+
+    // Rails
     private lateinit var liveSection: LinearLayout
     private lateinit var liveRail: LinearLayout
     private lateinit var historySection: LinearLayout
     private lateinit var historyRail: LinearLayout
-    private lateinit var vodSection: LinearLayout
-    private lateinit var vodRail: LinearLayout
-    private lateinit var firstCard: View
+    private lateinit var hotSection: LinearLayout
+    private lateinit var hotRail: LinearLayout
+    private lateinit var movieSection: LinearLayout
+    private lateinit var movieRail: LinearLayout
+    private lateinit var seriesSection: LinearLayout
+    private lateinit var seriesRail: LinearLayout
+    private lateinit var kidsSection: LinearLayout
+    private lateinit var kidsRail: LinearLayout
 
     private val stateListener: () -> Unit = {
-        handler.post { refreshRails() }
+        handler.post { refreshLiveAndHistoryRails() }
     }
 
     private val clockTicker = object : Runnable {
         override fun run() {
-            val now = Date()
-            clockText.text = timeFmt.format(now)
-            dateText.text = dateFmt.format(now)
+            clockText.text = timeFmt.format(Date())
             handler.postDelayed(this, 15_000)
         }
     }
@@ -74,9 +91,14 @@ class MainActivity : AppCompatActivity() {
         setContentView(buildRootView())
         HomeCortexApp.instance.addStateListener(stateListener)
         handler.post(clockTicker)
-        refreshRails()
-        loadVodRail()
-        firstCard.requestFocus()
+
+        // 1. 瞬时从本地缓存渲染直播、历史与海报墙（零白屏等待）
+        refreshLiveAndHistoryRails()
+        hydrateShelvesFromDiskCache()
+        firstFocusTarget.requestFocus()
+
+        // 2. 后台静默刷新云端最新数据
+        refreshVodShelvesFromCloud()
     }
 
     override fun onResume() {
@@ -84,7 +106,7 @@ class MainActivity : AppCompatActivity() {
         PlayerBus.updateState {
             if (PlayerBus.activePlayer == null) it.copy(mode = "home", playing = false) else it
         }
-        refreshRails()
+        refreshLiveAndHistoryRails()
     }
 
     override fun onDestroy() {
@@ -107,41 +129,44 @@ class MainActivity : AppCompatActivity() {
             setBackgroundResource(R.drawable.bg_cinema_backdrop)
         }
 
-        // === ULTRA-MINIMAL TOP BAR: ONLY TIME + SEARCH + SETTINGS ===
+        // ==================== 1. 极简顶部导航栏 ====================
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(d(44), d(28), d(44), d(16))
+            setPadding(d(40), d(18), d(40), d(12))
         }
 
-        val timeRow = LinearLayout(this).apply {
+        val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            clockText = TextView(this@MainActivity).apply {
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
-                typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-            }
-            dateText = TextView(this@MainActivity).apply {
-                setTextColor(Color.parseColor("#8E97AB"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setPadding(d(16), 0, 0, d(5))
-            }
-            addView(clockText)
-            addView(dateText)
-        }
-        topBar.addView(timeRow, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        val searchBtn = TvUiKit.makeIconButton(this, R.drawable.ic_search) {
-            openVod("search", "搜索")
-        }
-        val settingsBtn = TvUiKit.makeIconButton(this, R.drawable.ic_settings) {
-            startActivity(Intent(this, SettingsActivity::class.java))
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
         }
 
-        // Clean 1-click "▶ 返回播放" pill (only visible when a session was recently exited/paused; zero ghost audio)
+        val navSpecs = listOf(
+            Triple("首页", true) { /* already home */ },
+            Triple("看电视", false) { PlayerBus.launchLiveDirect(this) },
+            Triple("电影", false) { openVod("movie", "电影") },
+            Triple("电视剧", false) { openVod("tv", "电视剧") },
+            Triple("动画片", false) { openVod("kids", "动画片") },
+            Triple("投屏", false) { startActivity(Intent(this, CastActivity::class.java)) }
+        )
+
+        navSpecs.forEachIndexed { idx, (label, selected, action) ->
+            val pill = TvUiKit.makeNavPill(this, label, selected = selected) { action() }
+            if (idx == 0) firstFocusTarget = pill
+            navRow.addView(
+                pill,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) leftMargin = d(8)
+                }
+            )
+        }
+        topBar.addView(navRow, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        // 右侧：续播胶囊 + 搜索 + 设置 + 时钟
         resumeBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -151,23 +176,30 @@ class MainActivity : AppCompatActivity() {
             resumeBtn = TvUiKit.makeNavPill(this@MainActivity, "▶ 返回播放", selected = true) {
                 PlayerBus.resumeLastSession(this@MainActivity)
             }
-            val dismissBtn = TvUiKit.makeNavPill(this@MainActivity, "×") {
-                PlayerBus.clearLastSession()
-                refreshResumePill()
-            }
             addView(resumeBtn)
-            addView(dismissBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = d(6)
-            })
         }
         topBar.addView(resumeBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            rightMargin = d(16)
+            rightMargin = d(12)
         })
-        topBar.addView(searchBtn, LinearLayout.LayoutParams(d(44), d(44)))
-        topBar.addView(settingsBtn, LinearLayout.LayoutParams(d(44), d(44)).apply { leftMargin = d(14) })
+
+        val searchBtn = TvUiKit.makeIconButton(this, R.drawable.ic_search) {
+            openVod("search", "搜索")
+        }
+        val settingsBtn = TvUiKit.makeIconButton(this, R.drawable.ic_settings) {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }
+        clockText = TextView(this).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+            setPadding(d(16), 0, 0, 0)
+        }
+        topBar.addView(searchBtn, LinearLayout.LayoutParams(d(38), d(38)))
+        topBar.addView(settingsBtn, LinearLayout.LayoutParams(d(38), d(38)).apply { leftMargin = d(10) })
+        topBar.addView(clockText)
         outer.addView(topBar)
 
-        // === SCROLLABLE BODY (fits cleanly in 720dp without cutting bottom row) ===
+        // ==================== 2. 主滚动舞台 ====================
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             clipChildren = false
@@ -177,138 +209,205 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(d(44), d(10), d(44), d(32))
+            setPadding(d(40), d(4), d(40), d(36))
         }
 
-        // 1. FIVE BIG, UNMISTAKABLE, KID-AND-ELDER-FRIENDLY CARDS
-        val mainRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(d(4), d(6), d(4), d(14))
-        }
+        // 2.1 首屏沉浸式电影 Hero 横幅（Apple TV+ 风格）
+        body.addView(buildHeroBanner(), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(270)))
 
-        val specs = listOf(
-            CardSpec("看电视", R.drawable.bg_tile_live, R.drawable.ic_tv_live) {
-                PlayerBus.launchLiveDirect(this)
-            },
-            CardSpec("动画片", R.drawable.bg_tile_kids, R.drawable.ic_kids_star) {
-                openVod("kids", "动画片")
-            },
-            CardSpec("电影", R.drawable.bg_tile_movie, R.drawable.ic_movie_reel) {
-                openVod("movie", "电影")
-            },
-            CardSpec("电视剧", R.drawable.bg_tile_series, R.drawable.ic_series_play) {
-                openVod("tv", "电视剧")
-            },
-            CardSpec("手机投屏", R.drawable.bg_tile_cast, R.drawable.ic_cast_airplay) {
-                startActivity(Intent(this, CastActivity::class.java))
-            }
-        )
-
-        specs.forEachIndexed { idx, spec ->
-            val card = buildPrimaryCard(spec)
-            if (idx == 0) firstCard = card
-            mainRow.addView(
-                card,
-                LinearLayout.LayoutParams(0, d(256), 1f).apply {
-                    if (idx > 0) leftMargin = d(18)
-                }
-            )
-        }
-        body.addView(mainRow)
-
-        // 2. ONE-CLICK FREQUENT LIVE CHANNELS (CCTV-1, CCTV-14 少儿, 湖南卫视, etc.)
-        liveRail = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(d(4), d(6), d(4), d(10))
-        }
-        liveSection = buildRail("常看频道", liveRail)
+        // 2.2 常看直播（紧凑精致玻璃胶囊，一键看台）
+        liveRail = makeRailContainer()
+        liveSection = buildSection("常看直播", liveRail, topPadDp = 18)
         body.addView(liveSection)
 
-        // 3. CONTINUE WATCHING (only shown if history exists)
-        historyRail = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(d(4), d(6), d(4), d(10))
-        }
-        historySection = buildRail("接着看", historyRail)
+        // 2.3 接着看（带暖金进度条）
+        historyRail = makeRailContainer()
+        historySection = buildSection("接着看", historyRail, topPadDp = 18)
         body.addView(historySection)
 
-        // 4. POSTER RAIL (shown automatically once VOD/Alist sources are added)
-        vodRail = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(d(4), d(6), d(4), d(10))
-        }
-        vodSection = buildRail("为你推荐", vodRail)
-        body.addView(vodSection)
+        // 2.4 正在热播 / 精选电影 / 热门剧集 / 少儿动画
+        hotRail = makeRailContainer()
+        hotSection = buildSection("正在热播", hotRail, topPadDp = 18)
+        body.addView(hotSection)
+
+        movieRail = makeRailContainer()
+        movieSection = buildSection("精选电影", movieRail, topPadDp = 20)
+        body.addView(movieSection)
+
+        seriesRail = makeRailContainer()
+        seriesSection = buildSection("热门剧集", seriesRail, topPadDp = 20)
+        body.addView(seriesSection)
+
+        kidsRail = makeRailContainer()
+        kidsSection = buildSection("少儿与动画", kidsRail, topPadDp = 20)
+        body.addView(kidsSection)
 
         scroll.addView(body)
         outer.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         return outer
     }
 
-    private data class CardSpec(
-        val title: String,
-        val bgRes: Int,
-        val iconRes: Int,
-        val onClick: () -> Unit
-    )
-
-    private fun buildPrimaryCard(spec: CardSpec): View {
+    private fun buildHeroBanner(): FrameLayout {
         val d = { v: Int -> TvUiKit.dp(this, v) }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(d(16), d(24), d(16), d(24))
-            setBackgroundResource(spec.bgRes)
-            TvUiKit.attachFocusScale(this, 1.07f)
-
-            val halo = FrameLayout(this@MainActivity).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#24FFFFFF"))
-                }
-                val icon = ImageView(this@MainActivity).apply {
-                    setImageResource(spec.iconRes)
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                }
-                addView(icon, FrameLayout.LayoutParams(d(54), d(54), Gravity.CENTER))
+        val card = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#131722"))
+                setStroke(d(1), Color.parseColor("#1AFFFFFF"))
+                cornerRadius = d(20).toFloat()
             }
-            addView(halo, LinearLayout.LayoutParams(d(98), d(98)))
+            clipToOutline = true
+        }
 
-            addView(TextView(this@MainActivity).apply {
-                text = spec.title
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                setPadding(0, d(24), 0, 0)
-            })
+        heroBgImg = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0.88f
+        }
+        card.addView(
+            heroBgImg,
+            FrameLayout.LayoutParams(d(620), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END)
+        )
 
-            setOnClickListener { spec.onClick() }
+        // 电影院横向渐隐暗角（左深右透，文字永不花眼）
+        val leftScrim = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(
+                    Color.parseColor("#FF10131C"),
+                    Color.parseColor("#F510131C"),
+                    Color.parseColor("#9910131C"),
+                    Color.parseColor("#1510131C")
+                )
+            )
+        }
+        card.addView(leftScrim, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        val bottomScrim = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.TRANSPARENT, Color.parseColor("#B80B0D12"))
+            )
+        }
+        card.addView(bottomScrim, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, d(90), Gravity.BOTTOM))
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(d(34), d(22), d(34), d(22))
+        }
+
+        heroTagTv = TextView(this).apply {
+            text = "今日精选 · 电视直连"
+            setTextColor(TvUiKit.COLOR_GOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        heroTitleTv = TextView(this).apply {
+            text = "开启高清客厅影院"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, d(6), 0, d(6))
+        }
+        heroDescTv = TextView(this).apply {
+            text = "云端自动维护高清点播与国内直播源，按遥控器浏览下方电影、电视剧与少儿动画，或直接对小爱说你想看的节目。"
+            setTextColor(Color.parseColor("#A7B1C4"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(d(3).toFloat(), 1.15f)
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(0, d(18), 0, 0)
+        }
+        heroPlayBtn = TvUiKit.makeGlassCta(this, "▶ 立即观看", primary = true) {
+            val target = currentHeroItem
+            if (target != null) {
+                playVodItemDirectly(target)
+            } else {
+                PlayerBus.launchLiveDirect(this)
+            }
+        }
+        heroDetailBtn = TvUiKit.makeGlassCta(this, "查看详情", primary = false) {
+            val target = currentHeroItem
+            if (target != null) {
+                openVodDetail(target)
+            } else {
+                openVod("movie", "电影")
+            }
+        }
+        btnRow.addView(heroPlayBtn)
+        btnRow.addView(
+            heroDetailBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = d(12)
+            }
+        )
+
+        infoCol.addView(heroTagTv)
+        infoCol.addView(heroTitleTv)
+        infoCol.addView(heroDescTv, LinearLayout.LayoutParams(d(540), LinearLayout.LayoutParams.WRAP_CONTENT))
+        infoCol.addView(btnRow)
+
+        card.addView(infoCol, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        return card
+    }
+
+    private fun updateHero(item: VodItem) {
+        if (currentHeroItem?.id == item.id && currentHeroItem?.title == item.title) return
+        currentHeroItem = item
+        val meta = listOf(item.category, item.year, item.area, item.remarks)
+            .filter { it.isNotBlank() }
+            .take(4)
+            .joinToString("  ·  ")
+        heroTagTv.text = if (meta.isNotBlank()) meta else "精选推荐"
+        heroTitleTv.text = item.title
+        heroDescTv.text = item.description.ifBlank {
+            listOf(item.director, item.actors).filter { it.isNotBlank() }.joinToString(" · ")
+                .ifBlank { "云端已匹配 ${item.playGroups.size.coerceAtLeast(1)} 条高速直连线路，点击立即播放。" }
+        }
+        heroPlayBtn.text = if (item.allEpisodes().size > 1) "▶ 播放第 1 集" else "▶ 立即播放"
+        heroDetailBtn.text = "选集与详情"
+        if (item.cover.startsWith("http")) {
+            Glide.with(this)
+                .load(item.cover)
+                .diskCacheStrategy(DiskCacheStrategy.ALL)
+                .centerCrop()
+                .into(heroBgImg)
         }
     }
 
-    private fun buildRail(title: String, container: LinearLayout): LinearLayout {
+    private fun makeRailContainer(): LinearLayout {
+        val d = { v: Int -> TvUiKit.dp(this, v) }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(d(4), d(6), d(16), d(10))
+        }
+    }
+
+    private fun buildSection(title: String, container: LinearLayout, topPadDp: Int = 18): LinearLayout {
         val d = { v: Int -> TvUiKit.dp(this, v) }
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(0, d(18), 0, 0)
+            setPadding(0, d(topPadDp), 0, 0)
             addView(TextView(this@MainActivity).apply {
                 text = title
-                setTextColor(Color.parseColor("#A1A9BC"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextColor(Color.parseColor("#E5E9F0"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(d(4), 0, 0, d(8))
+                setPadding(d(4), 0, 0, d(6))
             })
             val hs = HorizontalScrollView(this@MainActivity).apply {
                 isHorizontalScrollBarEnabled = false
@@ -330,48 +429,95 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun openVodDetail(item: VodItem) {
+        startActivity(
+            Intent(this, VodActivity::class.java).apply {
+                putExtra("category", "movie")
+                putExtra("title", item.title)
+                putExtra("direct_vod_json", item.toFullJson().toString())
+            }
+        )
+    }
+
+    private fun playVodItemDirectly(item: VodItem) {
+        val eps = item.allEpisodes()
+        if (eps.isEmpty()) {
+            openVodDetail(item)
+            return
+        }
+        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}")
+        val idx = (hist?.episodeIndex ?: 0).coerceIn(0, eps.size - 1)
+        val pos = if (hist != null && hist.episodeIndex == idx) hist.positionMs else 0L
+        PlayerBus.launchPlayback(
+            this,
+            PlayRequest(
+                mode = "vod",
+                title = item.title,
+                url = eps[idx].url,
+                headers = item.headers,
+                vodItem = item,
+                vodEpisodes = eps,
+                episodeIndex = idx,
+                startPositionMs = pos
+            )
+        )
+    }
+
     private fun refreshResumePill() {
         val last = PlayerBus.lastSession
         if (last != null && last.title.isNotBlank()) {
-            val shortTitle = if (last.title.length > 10) last.title.take(10) + "…" else last.title
-            resumeBtn.text = "▶ 返回播放 · $shortTitle"
+            val shortTitle = if (last.title.length > 9) last.title.take(9) + "…" else last.title
+            resumeBtn.text = "▶ $shortTitle"
             resumeBar.visibility = View.VISIBLE
         } else {
             resumeBar.visibility = View.GONE
         }
     }
 
-    private fun refreshRails() {
+    private fun refreshLiveAndHistoryRails() {
         refreshResumePill()
         val d = { v: Int -> TvUiKit.dp(this, v) }
 
-        // 1. Curated quick live channels (prioritize CCTV-1, CCTV-14 少儿, 湖南卫视, CCTV-3, CCTV-8, CCTV-13)
+        // 1. 常看直播（精致深炭灰胶囊 + 红点 LIVE 标志）
         val allChannels = HomeCortexApp.instance.liveManager.channels
         liveRail.removeAllViews()
         if (allChannels.isNotEmpty()) {
             liveSection.visibility = View.VISIBLE
-            val preferredKeywords = listOf("CCTV-1 ", "CCTV-14", "湖南卫视", "CCTV-3", "CCTV-8 ", "CCTV-13", "CCTV-2", "CCTV-15")
+            val preferredKeywords = listOf("CCTV-1 ", "CCTV-14", "湖南卫视", "CCTV-3", "CCTV-6", "CCTV-8 ", "CCTV-13", "浙江卫视", "江苏卫视", "东方卫视")
             val picked = linkedSetOf<LiveChannel>()
             for (kw in preferredKeywords) {
                 allChannels.firstOrNull { it.name.contains(kw, ignoreCase = true) }?.let { picked.add(it) }
             }
             for (ch in allChannels) {
-                if (picked.size >= 10) break
+                if (picked.size >= 12) break
                 picked.add(ch)
             }
             picked.forEachIndexed { idx, ch ->
                 val globalIndex = allChannels.indexOf(ch).coerceAtLeast(0)
-                val btn = TextView(this).apply {
-                    text = ch.name
-                    setTextColor(Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(d(20), d(16), d(20), d(16))
+                val tile = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(d(16), d(12), d(16), d(12))
                     setBackgroundResource(R.drawable.bg_card_selector)
                     TvUiKit.attachFocusScale(this, 1.05f)
+
+                    val dot = View(this@MainActivity).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(TvUiKit.COLOR_LIVE_RED)
+                        }
+                    }
+                    addView(dot, LinearLayout.LayoutParams(d(7), d(7)).apply { rightMargin = d(10) })
+
+                    addView(TextView(this@MainActivity).apply {
+                        text = ch.name
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+
                     setOnClickListener {
                         PlayerBus.launchPlayback(
                             this@MainActivity,
@@ -387,32 +533,63 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 liveRail.addView(
-                    btn,
-                    LinearLayout.LayoutParams(d(186), d(76)).apply { if (idx > 0) leftMargin = d(14) }
+                    tile,
+                    LinearLayout.LayoutParams(d(170), d(54)).apply { if (idx > 0) leftMargin = d(12) }
                 )
             }
         } else {
             liveSection.visibility = View.GONE
         }
 
-        // 2. Continue watching (clean title-only cards)
+        // 2. 接着看（带底部暖琥珀金进度条）
         val history = HomeCortexApp.instance.configStore.loadHistory().take(8)
         historyRail.removeAllViews()
         if (history.isNotEmpty()) {
             historySection.visibility = View.VISIBLE
             history.forEachIndexed { idx, item ->
-                val label = if (item.episodeName.isNotBlank()) "${item.title} · ${item.episodeName}" else item.title
-                val btn = TextView(this).apply {
-                    text = label
-                    setTextColor(Color.parseColor("#E2E8F0"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    gravity = Gravity.CENTER_VERTICAL
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(d(20), d(16), d(20), d(16))
+                val card = FrameLayout(this).apply {
                     setBackgroundResource(R.drawable.bg_card_selector)
+                    clipToOutline = true
                     TvUiKit.attachFocusScale(this, 1.05f)
+
+                    val inner = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(d(16), d(12), d(16), d(14))
+                        addView(TextView(this@MainActivity).apply {
+                            text = item.title
+                            setTextColor(Color.WHITE)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                            typeface = Typeface.DEFAULT_BOLD
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                        val sub = when {
+                            item.mode == "live" -> "电视直播 · 点击继续观看"
+                            item.episodeName.isNotBlank() -> "${item.episodeName} · 已看 ${item.positionMs / 60000} 分钟"
+                            else -> "已看 ${item.positionMs / 60000} 分钟"
+                        }
+                        addView(TextView(this@MainActivity).apply {
+                            text = sub
+                            setTextColor(TvUiKit.COLOR_TEXT_MUTED)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setPadding(0, d(4), 0, 0)
+                        })
+                    }
+                    addView(inner, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+                    if (item.mode == "vod" && item.durationMs > 0L) {
+                        val ratio = (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0.05f, 1f)
+                        val track = FrameLayout(this@MainActivity).apply {
+                            setBackgroundColor(Color.parseColor("#24FFFFFF"))
+                            val bar = View(this@MainActivity).apply { setBackgroundColor(TvUiKit.COLOR_GOLD) }
+                            addView(bar, FrameLayout.LayoutParams((d(220) * ratio).toInt(), FrameLayout.LayoutParams.MATCH_PARENT))
+                        }
+                        addView(track, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, d(3), Gravity.BOTTOM))
+                    }
+
                     setOnClickListener {
                         if (item.mode == "live") {
                             PlayerBus.launchLiveDirect(this@MainActivity, item.title)
@@ -430,85 +607,92 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 historyRail.addView(
-                    btn,
-                    LinearLayout.LayoutParams(d(220), d(68)).apply { if (idx > 0) leftMargin = d(14) }
+                    card,
+                    LinearLayout.LayoutParams(d(220), d(70)).apply { if (idx > 0) leftMargin = d(12) }
                 )
             }
         } else {
             historySection.visibility = View.GONE
         }
-        if (currentFocus == null && ::firstCard.isInitialized) {
-            firstCard.requestFocus()
+    }
+
+    private fun hydrateShelvesFromDiskCache() {
+        val mgr = HomeCortexApp.instance.vodManager
+        val cachedLatest = mgr.readDiskShelf("home:latest")
+        if (cachedLatest.isNotEmpty()) {
+            renderPosterRail(hotSection, hotRail, cachedLatest, updateHeroFirst = true)
+        }
+        val cachedMovie = mgr.readDiskShelf("home:movie")
+        if (cachedMovie.isNotEmpty()) {
+            renderPosterRail(movieSection, movieRail, cachedMovie, updateHeroFirst = currentHeroItem == null)
+        }
+        val cachedSeries = mgr.readDiskShelf("home:tv")
+        if (cachedSeries.isNotEmpty()) {
+            renderPosterRail(seriesSection, seriesRail, cachedSeries, updateHeroFirst = false)
+        }
+        val cachedKids = mgr.readDiskShelf("home:kids")
+        if (cachedKids.isNotEmpty()) {
+            renderPosterRail(kidsSection, kidsRail, cachedKids, updateHeroFirst = false)
         }
     }
 
-    private fun loadVodRail() {
+    private fun refreshVodShelvesFromCloud() {
         val cfg = HomeCortexApp.instance.configStore.load()
         if (cfg.vodSources.isEmpty()) return
+        val mgr = HomeCortexApp.instance.vodManager
+
         scope.launch {
-            val items = HomeCortexApp.instance.vodManager.browseLatest(limitPerSource = 12)
-            if (items.isEmpty()) return@launch
-            val d = { v: Int -> TvUiKit.dp(this@MainActivity, v) }
-            vodRail.removeAllViews()
-            vodSection.visibility = View.VISIBLE
-            items.take(14).forEachIndexed { idx, item ->
-                val card = FrameLayout(this@MainActivity).apply {
-                    setBackgroundResource(R.drawable.bg_card_selector)
-                    clipToOutline = true
-                    TvUiKit.attachFocusScale(this, 1.06f)
-
-                    val img = ImageView(this@MainActivity).apply {
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                    }
-                    if (item.cover.startsWith("http")) {
-                        Glide.with(this@MainActivity).load(item.cover).centerCrop().into(img)
-                    }
-                    addView(img, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-
-                    val scrim = View(this@MainActivity).apply {
-                        background = GradientDrawable(
-                            GradientDrawable.Orientation.TOP_BOTTOM,
-                            intArrayOf(Color.TRANSPARENT, Color.parseColor("#E6080A10"))
-                        )
-                    }
-                    addView(scrim, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, d(82), Gravity.BOTTOM))
-
-                    addView(
-                        TextView(this@MainActivity).apply {
-                            text = item.title
-                            setTextColor(Color.WHITE)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                            typeface = Typeface.DEFAULT_BOLD
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
-                            setPadding(d(12), d(8), d(12), d(12))
-                        },
-                        FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
-                    )
-
-                    setOnClickListener {
-                        val eps = item.allEpisodes()
-                        if (eps.isNotEmpty()) {
-                            PlayerBus.launchPlayback(
-                                this@MainActivity,
-                                PlayRequest(
-                                    mode = "vod",
-                                    title = item.title,
-                                    url = eps.first().url,
-                                    headers = item.headers,
-                                    vodItem = item,
-                                    vodEpisodes = eps,
-                                    episodeIndex = 0
-                                )
-                            )
-                        }
-                    }
-                }
-                vodRail.addView(
-                    card,
-                    LinearLayout.LayoutParams(d(156), d(220)).apply { if (idx > 0) leftMargin = d(14) }
-                )
+            val latest = mgr.browseLatest(limitPerSource = 14)
+            if (latest.isNotEmpty()) {
+                renderPosterRail(hotSection, hotRail, latest, updateHeroFirst = currentHeroItem == null)
             }
+            val movies = mgr.browseSectionShelf("movie", limit = 14)
+            if (movies.isNotEmpty()) {
+                renderPosterRail(movieSection, movieRail, movies, updateHeroFirst = currentHeroItem == null)
+            }
+            val series = mgr.browseSectionShelf("tv", limit = 14)
+            if (series.isNotEmpty()) {
+                renderPosterRail(seriesSection, seriesRail, series, updateHeroFirst = false)
+            }
+            val kids = mgr.browseSectionShelf("kids", limit = 14)
+            if (kids.isNotEmpty()) {
+                renderPosterRail(kidsSection, kidsRail, kids, updateHeroFirst = false)
+            }
+        }
+    }
+
+    private fun renderPosterRail(
+        section: LinearLayout,
+        rail: LinearLayout,
+        items: List<VodItem>,
+        updateHeroFirst: Boolean
+    ) {
+        val d = { v: Int -> TvUiKit.dp(this, v) }
+        rail.removeAllViews()
+        if (items.isEmpty()) {
+            section.visibility = View.GONE
+            return
+        }
+        section.visibility = View.VISIBLE
+        if (updateHeroFirst && items.isNotEmpty()) {
+            updateHero(items.first())
+        }
+        items.take(14).forEachIndexed { idx, item ->
+            val card = TvUiKit.buildCinemaPosterCard(
+                ctx = this,
+                item = item,
+                posterWidthDp = 146,
+                posterHeightDp = 208,
+                onFocusChanged = { focused -> if (focused) updateHero(item) },
+                onClick = { openVodDetail(item) }
+            )
+            rail.addView(
+                card,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { if (idx > 0) leftMargin = d(16) }
+            )
         }
     }
 }

@@ -24,6 +24,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.bumptech.glide.Glide
+import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.homecortex.tv.HomeCortexApp
 import com.homecortex.tv.R
 import com.homecortex.tv.data.SourceHealth
@@ -36,13 +37,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /**
- * Fast, FongMi/TV-inspired VOD browser for 电影 / 电视剧 / 动画片 / 搜索:
- * - Queries ONLY the fastest verified alive source (~0.6s) with instant 5-min caching.
- * - Compact Genre (类型) / Area (地区) / Year (年份) filter strip + 1-click Source Switcher.
- * - Infinite scroll pagination.
- * - Full-screen Cinema Detail & Episode Grid overlay with 1-click resume and cross-site source switch.
+ * HomeCortex TV 2.0 极简影院点播页：
+ * - 单行子分类 Tab + 可折叠「筛选（地区/年份）」抽屉，首屏完整呈现 6 列 2:3 电影海报墙
+ * - 地区与年份直连云端 SQLite 片库索引（毫秒响应），配合本地磁盘缓存零等待
+ * - 支持从首页海报直接打开全屏电影详情与选集
  */
 class VodActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + Job())
@@ -51,23 +52,26 @@ class VodActivity : AppCompatActivity() {
     private lateinit var rootFrame: FrameLayout
     private lateinit var browseContainer: LinearLayout
     private lateinit var sourceBtn: TextView
+    private lateinit var filterToggleBtn: TextView
     private lateinit var searchBarContainer: LinearLayout
     private lateinit var searchInput: EditText
-    private lateinit var filterPanel: LinearLayout
+    private lateinit var genreBar: HorizontalScrollView
     private lateinit var genreRow: LinearLayout
+    private lateinit var advancedFilterPanel: LinearLayout
     private lateinit var areaRow: LinearLayout
     private lateinit var yearRow: LinearLayout
     private lateinit var statusTv: TextView
     private lateinit var gridRv: RecyclerView
 
-    // Full-screen Cinema Detail overlay
     private lateinit var detailOverlay: ScrollView
     private lateinit var detailBody: LinearLayout
     private var lastFocusedBeforeDetail: View? = null
+    private var openedDirectDetailOnly: Boolean = false
 
-    private var section: String = "movie" // "movie" | "tv" | "kids" | "search"
+    private var section: String = "movie"
     private var pageTitle: String = "电影"
     private var isSearchMode: Boolean = false
+    private var isFilterExpanded: Boolean = false
 
     private var aliveSources: List<SourceHealth> = emptyList()
     private var activeSource: SourceHealth? = null
@@ -100,6 +104,17 @@ class VodActivity : AppCompatActivity() {
         isSearchMode = (section == "search" || section == "all")
 
         setContentView(buildRootView())
+
+        val directJson = intent.getStringExtra("direct_vod_json")
+        if (!directJson.isNullOrBlank()) {
+            try {
+                val item = VodItem.fromFullJson(JSONObject(directJson))
+                openedDirectDetailOnly = true
+                openDetailOverlay(item)
+                return
+            } catch (_: Exception) {
+            }
+        }
         bootstrapSources()
     }
 
@@ -111,7 +126,15 @@ class VodActivity : AppCompatActivity() {
     @Deprecated("Handle detail overlay back cleanly")
     override fun onBackPressed() {
         if (detailOverlay.visibility == View.VISIBLE) {
+            if (openedDirectDetailOnly) {
+                finish()
+                return
+            }
             closeDetailOverlay()
+            return
+        }
+        if (isFilterExpanded) {
+            toggleAdvancedFilters(false)
             return
         }
         super.onBackPressed()
@@ -129,51 +152,114 @@ class VodActivity : AppCompatActivity() {
             clipToPadding = false
         }
 
-        // === TOP HEADER ===
-        val rightActions = LinearLayout(this).apply {
+        // ==================== 1. 极简顶栏（返回 + 分区 + 子分类Tab + 筛选 + 搜索） ====================
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(d(36), d(18), d(36), d(10))
         }
-        sourceBtn = TvUiKit.makeNavPill(this, "片源加载中...") {
-            showSourcePicker()
+
+        val backBtn = TvUiKit.makeNavPill(this, "← 返回") { finish() }
+        val titleTv = TextView(this).apply {
+            text = pageTitle
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(d(14), 0, d(18), 0)
         }
-        val toggleSearchBtn = TvUiKit.makeNavPill(this, if (isSearchMode) "分类" else "搜索") {
+
+        genreRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(d(2), d(2), d(8), d(2))
+        }
+        genreBar = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+            visibility = if (isSearchMode) View.GONE else View.VISIBLE
+            addView(genreRow)
+        }
+
+        filterToggleBtn = TvUiKit.makeNavPill(this, "筛选") {
+            toggleAdvancedFilters(!isFilterExpanded)
+        }.apply {
+            visibility = if (isSearchMode) View.GONE else View.VISIBLE
+        }
+
+        sourceBtn = TvUiKit.makeNavPill(this, "片源") { showSourcePicker() }.apply {
+            visibility = View.GONE // 仅在用户有多个自定义源（如 NAS/Alist）时才出现，平时彻底隐藏
+        }
+
+        val searchToggleBtn = TvUiKit.makeIconButton(this, R.drawable.ic_search) {
             if (searchBarContainer.visibility == View.VISIBLE) {
                 searchBarContainer.visibility = View.GONE
-                filterPanel.visibility = View.VISIBLE
+                genreBar.visibility = View.VISIBLE
+                filterToggleBtn.visibility = View.VISIBLE
                 isSearchMode = false
                 loadFilteredPage(reset = true)
             } else {
                 searchBarContainer.visibility = View.VISIBLE
-                filterPanel.visibility = View.GONE
+                genreBar.visibility = View.GONE
+                filterToggleBtn.visibility = View.GONE
+                toggleAdvancedFilters(false)
                 isSearchMode = true
                 searchInput.requestFocus()
             }
         }
-        rightActions.addView(sourceBtn)
-        rightActions.addView(
-            toggleSearchBtn,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = d(10)
-            }
-        )
-        browseContainer.addView(
-            TvUiKit.makeHeaderBar(
-                this,
-                title = pageTitle,
-                rightContent = rightActions,
-                onBack = { finish() }
-            )
-        )
 
-        // === OPTIONAL SEARCH BAR (shown in Search mode or when Search button clicked) ===
+        topBar.addView(backBtn)
+        topBar.addView(titleTv)
+        topBar.addView(genreBar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (isSearchMode) {
+            topBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        }
+        topBar.addView(sourceBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = d(8)
+        })
+        topBar.addView(filterToggleBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = d(8)
+        })
+        topBar.addView(searchToggleBtn, LinearLayout.LayoutParams(d(38), d(38)).apply {
+            leftMargin = d(10)
+        })
+        browseContainer.addView(topBar)
+
+        // ==================== 2. 可折叠地区/年份筛选抽屉（平时隐藏，省出 100+dp 空间！） ====================
+        advancedFilterPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(d(36), d(8), d(36), d(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#131722"))
+                setStroke(d(1), Color.parseColor("#14FFFFFF"))
+            }
+            visibility = View.GONE
+
+            areaRow = LinearLayout(this@VodActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            yearRow = LinearLayout(this@VodActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            addView(buildLabeledFilterRow("地区", areaRow))
+            addView(buildLabeledFilterRow("年份", yearRow).apply { setPadding(0, d(8), 0, 0) })
+        }
+        browseContainer.addView(advancedFilterPanel)
+
+        // ==================== 3. 搜索栏（仅搜索模式显示） ====================
         searchBarContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(d(36), 0, d(36), d(8))
+            setPadding(d(36), d(4), d(36), d(10))
             visibility = if (isSearchMode) View.VISIBLE else View.GONE
 
             val row = LinearLayout(this@VodActivity).apply {
@@ -205,13 +291,12 @@ class VodActivity : AppCompatActivity() {
             })
             addView(row)
 
-            // Quick hot keywords for kids & family
             val hotScroll = HorizontalScrollView(this@VodActivity).apply {
                 isHorizontalScrollBarEnabled = false
-                setPadding(0, d(8), 0, 0)
+                setPadding(0, d(10), 0, 0)
             }
             val hotRow = LinearLayout(this@VodActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            val hots = listOf("小猪佩奇", "汪汪队", "熊出没", "猫和老鼠", "奥特曼", "三国演义", "西游记", "甄嬛传", "庆余年")
+            val hots = listOf("小猪佩奇", "汪汪队", "熊出没", "奥特曼", "三国演义", "西游记", "流浪地球", "甄嬛传", "庆余年")
             hots.forEachIndexed { i, kw ->
                 val p = makeFilterChip(kw, selected = false) {
                     searchInput.setText(kw)
@@ -226,54 +311,28 @@ class VodActivity : AppCompatActivity() {
         }
         browseContainer.addView(searchBarContainer)
 
-        // === COMPACT 3-ROW FILTER BAR: 类型 / 地区 / 年份 ===
-        filterPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(d(36), 0, d(36), d(6))
-            visibility = if (isSearchMode) View.GONE else View.VISIBLE
-
-            genreRow = LinearLayout(this@VodActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            areaRow = LinearLayout(this@VodActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            yearRow = LinearLayout(this@VodActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            addView(buildLabeledFilterRow("类型", genreRow))
-            addView(buildLabeledFilterRow("地区", areaRow).apply { setPadding(0, d(5), 0, 0) })
-            addView(buildLabeledFilterRow("年份", yearRow).apply { setPadding(0, d(5), 0, 0) })
-        }
-        browseContainer.addView(filterPanel)
-
-        // === STATUS LINE ===
+        // ==================== 4. 轻量提示条（有内容时自动隐身，不占空间） ====================
         statusTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#8B9BB4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(TvUiKit.COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setPadding(d(38), d(2), d(38), d(4))
+            visibility = View.GONE
         }
         browseContainer.addView(statusTv)
 
-        // === 5-COLUMN POSTER GRID ===
+        // ==================== 5. 6 列影院海报墙（片名下置留白） ====================
         vodAdapter = VodAdapter(displayedItems)
         gridRv = RecyclerView(this).apply {
-            layoutManager = GridLayoutManager(this@VodActivity, 5)
+            layoutManager = GridLayoutManager(this@VodActivity, 6)
             adapter = vodAdapter
-            setPadding(d(30), d(2), d(30), d(24))
+            setPadding(d(28), d(4), d(28), d(28))
             clipToPadding = false
             clipChildren = false
         }
         browseContainer.addView(gridRv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         rootFrame.addView(browseContainer, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        // === FULL-SCREEN CINEMA DETAIL & EPISODE OVERLAY ===
+        // ==================== 6. 全屏影院详情覆盖层 ====================
         detailOverlay = ScrollView(this).apply {
             setBackgroundResource(R.drawable.bg_cinema_backdrop)
             isVerticalScrollBarEnabled = false
@@ -282,7 +341,7 @@ class VodActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 clipChildren = false
                 clipToPadding = false
-                setPadding(d(42), d(26), d(42), d(36))
+                setPadding(d(42), d(24), d(42), d(36))
             }
             addView(detailBody)
         }
@@ -290,6 +349,25 @@ class VodActivity : AppCompatActivity() {
 
         rebuildAreaAndYearRows()
         return rootFrame
+    }
+
+    private fun toggleAdvancedFilters(expand: Boolean) {
+        isFilterExpanded = expand
+        advancedFilterPanel.visibility = if (expand) View.VISIBLE else View.GONE
+        updateFilterToggleLabel()
+    }
+
+    private fun updateFilterToggleLabel() {
+        val activeTags = listOf(selectedArea, selectedYear).filter { it != "全部" }
+        if (activeTags.isNotEmpty()) {
+            filterToggleBtn.text = "筛选 · ${activeTags.joinToString("·")}"
+            filterToggleBtn.isSelected = true
+            filterToggleBtn.setTextColor(TvUiKit.COLOR_GOLD)
+        } else {
+            filterToggleBtn.text = if (isFilterExpanded) "收起筛选" else "筛选"
+            filterToggleBtn.isSelected = isFilterExpanded
+            filterToggleBtn.setTextColor(if (isFilterExpanded) TvUiKit.COLOR_GOLD else Color.parseColor("#B6C0D2"))
+        }
     }
 
     private fun buildLabeledFilterRow(label: String, container: LinearLayout): LinearLayout {
@@ -301,7 +379,7 @@ class VodActivity : AppCompatActivity() {
             clipToPadding = false
             addView(TextView(this@VodActivity).apply {
                 text = label
-                setTextColor(Color.parseColor("#7E8CA4"))
+                setTextColor(TvUiKit.COLOR_TEXT_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(0, 0, d(12), 0)
@@ -319,8 +397,8 @@ class VodActivity : AppCompatActivity() {
     private fun makeFilterChip(text: String, selected: Boolean, onClick: () -> Unit): TextView {
         val d = { v: Int -> TvUiKit.dp(this, v) }
         val normalBg = GradientDrawable().apply {
-            setColor(if (selected) Color.parseColor("#2B38BDF8") else Color.parseColor("#12FFFFFF"))
-            if (selected) setStroke(d(1), Color.parseColor("#6638BDF8"))
+            setColor(if (selected) TvUiKit.COLOR_GOLD_SOFT else Color.parseColor("#12FFFFFF"))
+            if (selected) setStroke(d(1), Color.parseColor("#88E5A04B"))
             cornerRadius = d(999).toFloat()
         }
         val focusBg = GradientDrawable().apply {
@@ -329,7 +407,7 @@ class VodActivity : AppCompatActivity() {
         }
         return TextView(this).apply {
             this.text = text
-            setTextColor(if (selected) Color.parseColor("#7DD3FC") else Color.parseColor("#CBD5E1"))
+            setTextColor(if (selected) TvUiKit.COLOR_GOLD else Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             gravity = Gravity.CENTER
@@ -339,8 +417,8 @@ class VodActivity : AppCompatActivity() {
                 background = if (focused) focusBg else normalBg
                 setTextColor(
                     when {
-                        focused -> Color.parseColor("#080C16")
-                        selected -> Color.parseColor("#7DD3FC")
+                        focused -> TvUiKit.COLOR_BG_DEEP
+                        selected -> TvUiKit.COLOR_GOLD
                         else -> Color.parseColor("#CBD5E1")
                     }
                 )
@@ -349,195 +427,219 @@ class VodActivity : AppCompatActivity() {
         }
     }
 
+    private fun showStatus(msg: String?) {
+        if (msg.isNullOrBlank()) {
+            statusTv.visibility = View.GONE
+        } else {
+            statusTv.text = msg
+            statusTv.visibility = View.VISIBLE
+        }
+    }
+
+    private fun bootstrapSources() {
+        // 先尝试 0.05s 秒显磁盘缓存的对应分区海报
+        if (!isSearchMode) {
+            val cached = HomeCortexApp.instance.vodManager.readDiskShelf("home:$section")
+            if (cached.isNotEmpty()) {
+                displayedItems.clear()
+                displayedItems.addAll(cached)
+                vodAdapter.notifyDataSetChanged()
+            } else {
+                showStatus("正在加载片单...")
+            }
+        } else {
+            showStatus("请输入片名或点选热门词搜索")
+        }
+
+        scope.launch {
+            val mgr = HomeCortexApp.instance.vodManager
+            aliveSources = mgr.ensureProbed()
+            if (aliveSources.isEmpty()) {
+                showStatus("暂无可用点播源，请确认云端服务在线")
+                return@launch
+            }
+            activeSource = mgr.getActiveSourceHealth() ?: aliveSources.first()
+            sourceBtn.visibility = if (aliveSources.size > 1) View.VISIBLE else View.GONE
+            if (aliveSources.size > 1) {
+                sourceBtn.text = mgr.cleanSourceDisplayName(activeSource!!.source.name)
+            }
+
+            rebuildGenreRow()
+            if (isSearchMode) {
+                searchInput.requestFocus()
+            } else {
+                loadFilteredPage(reset = true)
+            }
+        }
+    }
+
     private fun rebuildGenreRow() {
         val d = { v: Int -> TvUiKit.dp(this, v) }
+        val health = activeSource ?: return
+        sectionCategories = HomeCortexApp.instance.vodManager.categoriesForSection(health, section)
+        if (selectedTypeId.isBlank() && sectionCategories.isNotEmpty()) {
+            selectedTypeId = sectionCategories.first().id
+            selectedGenreName = sectionCategories.first().name
+        }
         genreRow.removeAllViews()
-        val cats = sectionCategories.ifEmpty { listOf(VodCategory("", "0", "全部")) }
-        cats.forEachIndexed { i, cat ->
-            val chip = makeFilterChip(cat.name, selected = (cat.name == selectedGenreName)) {
-                selectedGenreName = cat.name
+        sectionCategories.forEachIndexed { idx, cat ->
+            val sel = (cat.id == selectedTypeId && cat.name == selectedGenreName)
+            val chip = makeFilterChip(cat.name, selected = sel) {
                 selectedTypeId = cat.id
+                selectedGenreName = cat.name
                 rebuildGenreRow()
                 loadFilteredPage(reset = true)
             }
-            genreRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                if (i > 0) leftMargin = d(7)
-            })
+            genreRow.addView(
+                chip,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) leftMargin = d(8)
+                }
+            )
         }
     }
 
     private fun rebuildAreaAndYearRows() {
         val d = { v: Int -> TvUiKit.dp(this, v) }
         areaRow.removeAllViews()
-        areaOptions.forEachIndexed { i, a ->
-            val chip = makeFilterChip(a, selected = (a == selectedArea)) {
-                selectedArea = a
+        areaOptions.forEachIndexed { idx, area ->
+            val chip = makeFilterChip(area, selected = (area == selectedArea)) {
+                selectedArea = area
                 rebuildAreaAndYearRows()
+                updateFilterToggleLabel()
                 loadFilteredPage(reset = true)
             }
-            areaRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                if (i > 0) leftMargin = d(7)
-            })
+            areaRow.addView(
+                chip,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) leftMargin = d(8)
+                }
+            )
         }
         yearRow.removeAllViews()
-        yearOptions.forEachIndexed { i, y ->
-            val chip = makeFilterChip(y, selected = (y == selectedYear)) {
-                selectedYear = y
+        yearOptions.forEachIndexed { idx, yr ->
+            val chip = makeFilterChip(yr, selected = (yr == selectedYear)) {
+                selectedYear = yr
                 rebuildAreaAndYearRows()
+                updateFilterToggleLabel()
                 loadFilteredPage(reset = true)
             }
-            yearRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                if (i > 0) leftMargin = d(7)
-            })
+            yearRow.addView(
+                chip,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) leftMargin = d(8)
+                }
+            )
         }
-    }
-
-    private fun bootstrapSources() {
-        statusTv.text = "正在连接片源..."
-        scope.launch {
-            val vm = HomeCortexApp.instance.vodManager
-            aliveSources = vm.ensureProbed()
-            if (aliveSources.isEmpty()) {
-                sourceBtn.text = "无可用片源"
-                statusTv.text = "暂未找到可用片源，可在后台管理页添加"
-                return@launch
-            }
-            selectSource(vm.getActiveSourceHealth() ?: aliveSources.first(), triggerLoad = !isSearchMode)
-            if (isSearchMode) {
-                statusTv.text = "输入片名或选择热门词开始搜索"
-                searchInput.requestFocus()
-            }
-        }
-    }
-
-    private fun selectSource(health: SourceHealth, triggerLoad: Boolean) {
-        val vm = HomeCortexApp.instance.vodManager
-        activeSource = health
-        vm.preferredSourceUrl = health.cleanUrl
-        sourceBtn.text = "${vm.cleanSourceDisplayName(health.source.name)} ▾"
-
-        sectionCategories = vm.categoriesForSection(health, section)
-        val firstCat = sectionCategories.firstOrNull()
-        selectedGenreName = firstCat?.name ?: "全部"
-        selectedTypeId = firstCat?.id ?: ""
-        selectedArea = "全部"
-        selectedYear = "全部"
-        rebuildGenreRow()
-        rebuildAreaAndYearRows()
-        if (triggerLoad) {
-            loadFilteredPage(reset = true)
-        }
-    }
-
-    private fun showSourcePicker() {
-        if (aliveSources.isEmpty()) return
-        val vm = HomeCortexApp.instance.vodManager
-        val labels = aliveSources.map {
-            val sec = String.format("%.1fs", it.latencyMs / 1000.0)
-            "${vm.cleanSourceDisplayName(it.source.name)}  ($sec)"
-        }.toTypedArray()
-        val curIdx = aliveSources.indexOfFirst { it.cleanUrl == activeSource?.cleanUrl }.coerceAtLeast(0)
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("切换片源（仅显示可用高速站）")
-            .setSingleChoiceItems(labels, curIdx) { dialog, which ->
-                selectSource(aliveSources[which], triggerLoad = !isSearchMode)
-                dialog.dismiss()
-            }
-            .show()
     }
 
     private fun loadFilteredPage(reset: Boolean) {
-        val src = activeSource ?: return
+        val health = activeSource ?: return
+        if (!reset && (isLoadingMore || !hasMorePages)) return
+
         if (reset) {
             activeLoadJob?.cancel()
             currentPage = 1
-            hasMorePages = false
-            isLoadingMore = false
-            statusTv.text = "加载中..."
-        } else {
-            if (isLoadingMore || !hasMorePages) return
             isLoadingMore = true
-            currentPage++
+            // 优先秒显对应筛选键的磁盘缓存
+            val cleanArea = if (selectedArea == "全部") "" else selectedArea
+            val cleanYear = if (selectedYear == "全部") "" else selectedYear
+            val diskHit = HomeCortexApp.instance.vodManager.readDiskShelf(
+                "browse:${health.cleanUrl}:$selectedTypeId:$cleanArea:$cleanYear"
+            )
+            if (diskHit.isNotEmpty()) {
+                displayedItems.clear()
+                displayedItems.addAll(diskHit)
+                vodAdapter.notifyDataSetChanged()
+                showStatus(null)
+            } else if (displayedItems.isEmpty()) {
+                showStatus("正在筛选片单...")
+            }
+        } else {
+            isLoadingMore = true
+            currentPage += 1
         }
 
-        val targetPage = currentPage
-        val fallbackSubs = if (selectedGenreName == "全部") {
-            sectionCategories.drop(1).map { it.id }.filter { it.isNotBlank() }
-        } else {
-            emptyList()
-        }
+        val fallbackSubIds = if (selectedGenreName == "全部") {
+            sectionCategories.drop(1).map { it.id }
+        } else emptyList()
+
         activeLoadJob = scope.launch {
             val res = HomeCortexApp.instance.vodManager.browseFiltered(
-                health = src,
+                health = health,
                 typeId = selectedTypeId,
                 area = selectedArea,
                 year = selectedYear,
-                page = targetPage,
-                fallbackSubIds = fallbackSubs
+                page = currentPage,
+                fallbackSubIds = fallbackSubIds
             )
-            hasMorePages = res.hasMore
             isLoadingMore = false
-
+            hasMorePages = res.hasMore
             if (reset) {
                 displayedItems.clear()
                 displayedItems.addAll(res.items)
                 vodAdapter.notifyDataSetChanged()
-                gridRv.scrollToPosition(0)
-                if (displayedItems.isNotEmpty() && currentFocus !is EditText) {
-                    gridRv.post {
-                        gridRv.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                    }
+                if (displayedItems.isEmpty()) {
+                    showStatus("当前筛选条件下暂无匹配影片，试试切换地区或年份")
+                } else {
+                    showStatus(null)
                 }
             } else if (res.items.isNotEmpty()) {
-                val start = displayedItems.size
-                val existingIds = displayedItems.map { it.id }.toSet()
-                val added = res.items.filterNot { it.id in existingIds }
-                displayedItems.addAll(added)
-                vodAdapter.notifyItemRangeInserted(start, added.size)
-            }
-
-            statusTv.text = if (displayedItems.isEmpty()) {
-                "当前筛选暂无匹配作品，可切换地区、年份或右上角换源"
-            } else {
-                val filterDesc = listOfNotNull(
-                    selectedGenreName.takeIf { it != "全部" },
-                    selectedArea.takeIf { it != "全部" },
-                    selectedYear.takeIf { it != "全部" }
-                ).joinToString(" · ")
-                val suffix = if (hasMorePages) " · 向下翻页自动加载更多" else ""
-                if (filterDesc.isBlank()) "共 ${displayedItems.size} 部$suffix" else "$filterDesc · 共 ${displayedItems.size} 部$suffix"
+                val existing = displayedItems.map { it.id + ":" + it.title }.toHashSet()
+                val fresh = res.items.filter { (it.id + ":" + it.title) !in existing }
+                if (fresh.isNotEmpty()) {
+                    val startPos = displayedItems.size
+                    displayedItems.addAll(fresh)
+                    vodAdapter.notifyItemRangeInserted(startPos, fresh.size)
+                }
             }
         }
     }
 
-    private fun performKeywordSearch(query: String) {
-        val q = query.trim()
-        if (q.isEmpty()) {
-            loadFilteredPage(reset = true)
-            return
-        }
+    private fun performKeywordSearch(raw: String) {
+        val kw = raw.trim()
+        if (kw.isEmpty()) return
         activeLoadJob?.cancel()
-        hasMorePages = false
-        statusTv.text = "正在全站快速搜索「$q」..."
+        showStatus("正在全网聚合搜索「$kw」...")
+        displayedItems.clear()
+        vodAdapter.notifyDataSetChanged()
+
         activeLoadJob = scope.launch {
-            val items = HomeCortexApp.instance.vodManager.search(q, categoryHint = section)
+            val items = HomeCortexApp.instance.vodManager.search(kw, categoryHint = section)
             displayedItems.clear()
             displayedItems.addAll(items)
             vodAdapter.notifyDataSetChanged()
-            statusTv.text = if (items.isEmpty()) "未找到《$q》，换个关键词试试" else "找到 ${items.size} 部相关作品"
-            if (items.isNotEmpty()) {
-                gridRv.post {
-                    gridRv.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                }
+            if (items.isEmpty()) {
+                showStatus("未找到「$kw」相关可播片源")
+            } else {
+                showStatus("找到 ${items.size} 部与「$kw」相关的影片")
             }
         }
     }
 
-    // ==================== CINEMA DETAIL & EPISODE OVERLAY ====================
+    private fun showSourcePicker() {
+        if (aliveSources.size <= 1) return
+        val mgr = HomeCortexApp.instance.vodManager
+        val labels = aliveSources.map { "${mgr.cleanSourceDisplayName(it.source.name)} (${it.latencyMs}ms)" }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("切换片库")
+            .setItems(labels) { _, which ->
+                activeSource = aliveSources[which]
+                mgr.preferredSourceUrl = activeSource!!.cleanUrl
+                sourceBtn.text = mgr.cleanSourceDisplayName(activeSource!!.source.name)
+                selectedTypeId = ""
+                selectedGenreName = "全部"
+                rebuildGenreRow()
+                loadFilteredPage(reset = true)
+            }
+            .show()
+    }
+
+    // ==================== 全屏影院详情与选集 ====================
 
     private fun openDetailOverlay(item: VodItem) {
         lastFocusedBeforeDetail = currentFocus
-        renderDetailOverlay(item)
+        renderDetailOverlay(item, selectedLineKey = null, selectedRangeIdx = 0)
         detailOverlay.visibility = View.VISIBLE
         detailOverlay.scrollTo(0, 0)
     }
@@ -551,16 +653,28 @@ class VodActivity : AppCompatActivity() {
         val d = { v: Int -> TvUiKit.dp(this, v) }
         detailBody.removeAllViews()
 
-        // Top back row
-        val backRow = LinearLayout(this).apply {
+        val lineEntries = item.playGroups.entries.filter { it.value.isNotEmpty() }
+        val activeLineKey = selectedLineKey?.takeIf { k -> lineEntries.any { it.key == k } }
+            ?: lineEntries.firstOrNull { (_, eps) -> eps.any { it.url.contains("m3u8", true) } }?.key
+            ?: lineEntries.firstOrNull()?.key
+            ?: ""
+        val episodes = item.playGroups[activeLineKey].orEmpty()
+
+        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}")
+        val resumeIdx = (hist?.episodeIndex ?: 0).coerceIn(0, (episodes.size - 1).coerceAtLeast(0))
+
+        // 顶部极简返回条
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, d(18))
-            addView(TvUiKit.makeNavPill(this@VodActivity, "← 返回列表") { closeDetailOverlay() })
+            addView(TvUiKit.makeNavPill(this@VodActivity, "← 返回") {
+                if (openedDirectDetailOnly) finish() else closeDetailOverlay()
+            })
         }
-        detailBody.addView(backRow)
+        detailBody.addView(topBar)
 
-        // Hero Row: Poster + Info + CTAs
+        // Hero 电影详情行
         val heroRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
@@ -569,55 +683,64 @@ class VodActivity : AppCompatActivity() {
 
         val posterFrame = FrameLayout(this).apply {
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#161D2E"))
-                cornerRadius = d(16).toFloat()
+                setColor(TvUiKit.COLOR_SURFACE)
+                setStroke(d(1), Color.parseColor("#24FFFFFF"))
+                cornerRadius = d(14).toFloat()
             }
             clipToOutline = true
-            val img = ImageView(this@VodActivity).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-            }
+            val img = ImageView(this@VodActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
             if (item.cover.startsWith("http")) {
-                Glide.with(this@VodActivity).load(item.cover).centerCrop().into(img)
+                Glide.with(this@VodActivity).load(item.cover).diskCacheStrategy(DiskCacheStrategy.ALL).centerCrop().into(img)
+            } else {
+                img.setImageResource(R.drawable.ic_movie_reel)
             }
             addView(img, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         }
-        heroRow.addView(posterFrame, LinearLayout.LayoutParams(d(185), d(258)))
+        heroRow.addView(posterFrame, LinearLayout.LayoutParams(d(184), d(266)))
 
         val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(d(28), d(4), 0, 0)
+            setPadding(d(28), d(2), 0, 0)
         }
         infoCol.addView(TextView(this).apply {
             text = item.title
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
             typeface = Typeface.DEFAULT_BOLD
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
         })
 
-        val metaParts = listOf(item.year, item.area, item.category, item.remarks, item.sourceName)
-            .filter { it.isNotBlank() }
-        if (metaParts.isNotEmpty()) {
-            infoCol.addView(TextView(this).apply {
-                text = metaParts.joinToString("  ·  ")
-                setTextColor(Color.parseColor("#93C5FD"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, d(10), 0, 0)
-            })
+        val badgeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, d(10), 0, d(10))
         }
+        listOf(item.category, item.year, item.area, item.remarks)
+            .filter { it.isNotBlank() }
+            .forEachIndexed { idx, txt ->
+                val b = TvUiKit.makeBadge(
+                    this,
+                    txt,
+                    if (idx == 0) TvUiKit.COLOR_GOLD_SOFT else Color.parseColor("#18FFFFFF"),
+                    if (idx == 0) TvUiKit.COLOR_GOLD else Color.parseColor("#CBD5E1")
+                )
+                badgeRow.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) leftMargin = d(8)
+                })
+            }
+        infoCol.addView(badgeRow)
 
-        if (item.actors.isNotBlank()) {
+        val castInfo = listOf(
+            if (item.director.isNotBlank()) "导演：${item.director}" else "",
+            if (item.actors.isNotBlank()) "主演：${item.actors}" else ""
+        ).filter { it.isNotBlank() }.joinToString("   ")
+        if (castInfo.isNotBlank()) {
             infoCol.addView(TextView(this).apply {
-                text = "主演：${item.actors}"
-                setTextColor(Color.parseColor("#94A3B8"))
+                text = castInfo
+                setTextColor(Color.parseColor("#9BA3B7"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, d(8), 0, 0)
             })
         }
 
@@ -625,28 +748,14 @@ class VodActivity : AppCompatActivity() {
             infoCol.addView(TextView(this).apply {
                 text = item.description
                 setTextColor(Color.parseColor("#CBD5E1"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                maxLines = 3
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                maxLines = 4
                 ellipsize = TextUtils.TruncateAt.END
-                setLineSpacing(d(4).toFloat(), 1.0f)
-                setPadding(0, d(10), 0, 0)
+                setLineSpacing(d(3).toFloat(), 1.2f)
+                setPadding(0, d(8), 0, 0)
             })
         }
 
-        // Determine active line (prefer m3u8)
-        val lineEntries = item.playGroups.entries.toList()
-        val preferredEntry = when {
-            selectedLineKey != null -> lineEntries.firstOrNull { it.key == selectedLineKey }
-            else -> lineEntries.firstOrNull { (_, eps) ->
-                eps.any { it.url.contains(".m3u8", true) || it.url.contains(".mp4", true) }
-            }
-        } ?: lineEntries.firstOrNull()
-        val activeLineKey = preferredEntry?.key.orEmpty()
-        val episodes = preferredEntry?.value ?: emptyList()
-
-        // History lookup for 1-click resume
-        val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}")
-        val resumeIdx = hist?.episodeIndex?.coerceIn(0, (episodes.size - 1).coerceAtLeast(0)) ?: 0
         val playLabel = when {
             episodes.isEmpty() -> "暂无可播线路"
             hist != null && hist.positionMs > 5000L -> "▶ 继续观看 · ${episodes[resumeIdx].name}"
@@ -663,33 +772,27 @@ class VodActivity : AppCompatActivity() {
         }
         val playBtn = TvUiKit.makeGlassCta(this, playLabel, primary = true) {
             if (episodes.isNotEmpty()) {
-                playVodEpisode(item, episodes, if (hist != null) resumeIdx else 0)
+                playVodEpisode(item, episodes, if (hist != null) resumeIdx else 0, activeLineKey)
             } else {
-                Toast.makeText(this, "当前站暂无可播线路，请点右侧全站换源", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "当前暂无可播线路", Toast.LENGTH_SHORT).show()
             }
         }
-        val altSourceBtn = TvUiKit.makeGlassCta(this, "全站换源", primary = false) {
-            searchAlternateSources(item.title)
-        }
         btnRow.addView(playBtn)
-        btnRow.addView(altSourceBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            leftMargin = d(14)
-        })
         infoCol.addView(btnRow)
 
         heroRow.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         detailBody.addView(heroRow)
 
-        // Line selector (if >1 line)
+        // 云端多线路切换（播放失败也会自动无缝切，这里方便手动挑最快线路）
         if (lineEntries.size > 1) {
             val lineRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, d(20), 0, 0)
                 addView(TextView(this@VodActivity).apply {
-                    text = "线路"
-                    setTextColor(Color.parseColor("#8B9BB4"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    text = "线路 (${lineEntries.size})"
+                    setTextColor(TvUiKit.COLOR_TEXT_MUTED)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                     typeface = Typeface.DEFAULT_BOLD
                     setPadding(0, 0, d(12), 0)
                 })
@@ -705,7 +808,7 @@ class VodActivity : AppCompatActivity() {
             detailBody.addView(lineRow)
         }
 
-        // Episode Grid (with range tabs when > 32 episodes)
+        // 选集区
         if (episodes.size > 1) {
             val chunkSize = 32
             val totalRanges = (episodes.size + chunkSize - 1) / chunkSize
@@ -714,11 +817,11 @@ class VodActivity : AppCompatActivity() {
             val epHeader = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, d(22), 0, d(10))
+                setPadding(0, d(20), 0, d(10))
                 addView(TextView(this@VodActivity).apply {
                     text = "选集（共 ${episodes.size} 集）"
-                    setTextColor(Color.parseColor("#CBD5E1"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                     typeface = Typeface.DEFAULT_BOLD
                 })
             }
@@ -730,7 +833,7 @@ class VodActivity : AppCompatActivity() {
                         renderDetailOverlay(item, selectedLineKey = activeLineKey, selectedRangeIdx = r)
                     }
                     epHeader.addView(tab, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                        leftMargin = d(10)
+                        leftMargin = d(8)
                     })
                 }
             }
@@ -754,8 +857,8 @@ class VodActivity : AppCompatActivity() {
                 val isLastWatched = (hist != null && hist.episodeIndex == idx)
                 val epBtn = TextView(this).apply {
                     text = ep.name
-                    setTextColor(if (isLastWatched) Color.parseColor("#38BDF8") else Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(if (isLastWatched) TvUiKit.COLOR_GOLD else Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                     typeface = Typeface.DEFAULT_BOLD
                     gravity = Gravity.CENTER
                     maxLines = 1
@@ -763,7 +866,7 @@ class VodActivity : AppCompatActivity() {
                     setPadding(d(8), d(11), d(8), d(11))
                     setBackgroundResource(R.drawable.bg_card_selector)
                     TvUiKit.attachFocusScale(this, 1.05f)
-                    setOnClickListener { playVodEpisode(item, episodes, idx) }
+                    setOnClickListener { playVodEpisode(item, episodes, idx, activeLineKey) }
                 }
                 rowLayout?.addView(
                     epBtn,
@@ -772,7 +875,6 @@ class VodActivity : AppCompatActivity() {
                     }
                 )
             }
-            // Pad trailing slots so last row columns align cleanly
             val rem = (endIdx - startIdx) % cols
             if (rem != 0 && rowLayout != null) {
                 for (k in rem until cols) {
@@ -784,28 +886,7 @@ class VodActivity : AppCompatActivity() {
         playBtn.post { playBtn.requestFocus() }
     }
 
-    private fun searchAlternateSources(title: String) {
-        Toast.makeText(this, "正在其他可用源查找《$title》...", Toast.LENGTH_SHORT).show()
-        scope.launch {
-            val matches = HomeCortexApp.instance.vodManager.search(title, categoryHint = section)
-                .filter { it.allEpisodes().isNotEmpty() }
-            if (matches.isEmpty()) {
-                Toast.makeText(this@VodActivity, "未找到其他片源", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            val labels = matches.take(10).map {
-                "${it.sourceName} · ${it.title} (${it.remarks.ifBlank { "${it.allEpisodes().size}集" }})"
-            }.toTypedArray()
-            AlertDialog.Builder(this@VodActivity, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("选择其他片源")
-                .setItems(labels) { _, which ->
-                    renderDetailOverlay(matches[which])
-                }
-                .show()
-        }
-    }
-
-    private fun playVodEpisode(item: VodItem, eps: List<Episode>, index: Int) {
+    private fun playVodEpisode(item: VodItem, eps: List<Episode>, index: Int, lineKey: String = "") {
         val hist = HomeCortexApp.instance.configStore.findHistory("${item.sourceName}:${item.title}")
         val startMs = if (hist != null && hist.episodeIndex == index) hist.positionMs else 0L
         PlayerBus.launchPlayback(
@@ -823,68 +904,83 @@ class VodActivity : AppCompatActivity() {
         )
     }
 
+    // ==================== 6 列商业级电影海报适配器（片名下置留白） ====================
+
     private inner class VodAdapter(private val items: List<VodItem>) : RecyclerView.Adapter<VodVH>() {
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VodVH {
             val d = { v: Int -> TvUiKit.dp(this@VodActivity, v) }
-            val card = FrameLayout(this@VodActivity).apply {
-                setBackgroundResource(R.drawable.bg_card_selector)
-                clipToOutline = true
-                TvUiKit.attachFocusScale(this, 1.05f)
+            val normalFrameBg = GradientDrawable().apply {
+                setColor(TvUiKit.COLOR_SURFACE)
+                setStroke(d(1), Color.parseColor("#16FFFFFF"))
+                cornerRadius = d(12).toFloat()
+            }
+            val focusFrameBg = GradientDrawable().apply {
+                setColor(TvUiKit.COLOR_SURFACE)
+                setStroke(d(3), Color.WHITE)
+                cornerRadius = d(12).toFloat()
+            }
+
+            val root = LinearLayout(this@VodActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+                isFocusable = true
+                isFocusableInTouchMode = true
                 layoutParams = RecyclerView.LayoutParams(
                     RecyclerView.LayoutParams.MATCH_PARENT,
-                    d(226)
-                ).apply { setMargins(d(7), d(6), d(7), d(8)) }
+                    RecyclerView.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(d(8), d(6), d(8), d(14)) }
+            }
+
+            val posterFrame = FrameLayout(this@VodActivity).apply {
+                background = normalFrameBg
+                clipToOutline = true
+                setPadding(d(2), d(2), d(2), d(2))
             }
             val poster = ImageView(this@VodActivity).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(Color.parseColor("#111827"))
-            }
-            val scrim = View(this@VodActivity).apply {
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.TRANSPARENT, Color.parseColor("#EB060912"))
-                )
+                setBackgroundColor(TvUiKit.COLOR_SURFACE)
             }
             val badge = TextView(this@VodActivity).apply {
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(d(7), d(3), d(7), d(3))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(d(6), d(2), d(6), d(2))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#B30F172A"))
-                    cornerRadius = d(7).toFloat()
+                    setColor(Color.parseColor("#BD0B0D12"))
+                    cornerRadius = d(6).toFloat()
                 }
             }
-            val title = TextView(this@VodActivity).apply {
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val sub = TextView(this@VodActivity).apply {
-                setTextColor(Color.parseColor("#94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, d(2), 0, 0)
-            }
-            val bottomBox = LinearLayout(this@VodActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(d(10), d(6), d(10), d(10))
-                addView(title)
-                addView(sub)
-            }
-            card.addView(poster, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-            card.addView(scrim, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, d(94), Gravity.BOTTOM))
-            card.addView(
+            posterFrame.addView(poster, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            posterFrame.addView(
                 badge,
                 FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
-                    topMargin = d(7); rightMargin = d(7)
+                    topMargin = d(6); rightMargin = d(6)
                 }
             )
-            card.addView(bottomBox, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
-            return VodVH(card, poster, title, sub, badge)
+
+            val title = TextView(this@VodActivity).apply {
+                setTextColor(Color.parseColor("#D8DEE9"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(d(2), d(7), d(2), 0)
+            }
+            val sub = TextView(this@VodActivity).apply {
+                setTextColor(TvUiKit.COLOR_TEXT_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(d(2), d(2), d(2), 0)
+            }
+
+            root.addView(posterFrame, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, d(216)))
+            root.addView(title)
+            root.addView(sub)
+            return VodVH(root, posterFrame, poster, title, sub, badge, normalFrameBg, focusFrameBg)
         }
 
         override fun getItemCount() = items.size
@@ -907,22 +1003,35 @@ class VodActivity : AppCompatActivity() {
                 holder.badge.visibility = View.GONE
             }
             if (item.cover.startsWith("http")) {
-                Glide.with(this@VodActivity).load(item.cover).centerCrop().into(holder.poster)
+                Glide.with(this@VodActivity)
+                    .load(item.cover)
+                    .diskCacheStrategy(DiskCacheStrategy.ALL)
+                    .centerCrop()
+                    .into(holder.poster)
             } else {
                 holder.poster.setImageResource(R.drawable.ic_movie_reel)
             }
             holder.itemView.setOnClickListener { openDetailOverlay(item) }
-            // Trigger infinite scroll when user focuses near the bottom row
             holder.itemView.setOnFocusChangeListener { v, hasFocus ->
                 v.animate().scaleX(if (hasFocus) 1.05f else 1.0f).scaleY(if (hasFocus) 1.05f else 1.0f).setDuration(130).start()
-                v.elevation = if (hasFocus) 16f else 2f
-                if (hasFocus && !isSearchMode && hasMorePages && position >= items.size - 10) {
+                v.elevation = if (hasFocus) 18f else 2f
+                holder.posterFrame.background = if (hasFocus) holder.focusBg else holder.normalBg
+                holder.title.setTextColor(if (hasFocus) Color.WHITE else Color.parseColor("#D8DEE9"))
+                if (hasFocus && !isSearchMode && hasMorePages && position >= items.size - 12) {
                     loadFilteredPage(reset = false)
                 }
             }
         }
     }
 
-    private class VodVH(v: View, val poster: ImageView, val title: TextView, val sub: TextView, val badge: TextView) :
-        RecyclerView.ViewHolder(v)
+    private class VodVH(
+        v: View,
+        val posterFrame: FrameLayout,
+        val poster: ImageView,
+        val title: TextView,
+        val sub: TextView,
+        val badge: TextView,
+        val normalBg: GradientDrawable,
+        val focusBg: GradientDrawable
+    ) : RecyclerView.ViewHolder(v)
 }

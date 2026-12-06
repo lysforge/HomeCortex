@@ -35,6 +35,7 @@ from tv_hub.vod import (
     is_blocked_vod_item,
     map_to_standard_category,
     score_title_relevance,
+    vod_quality_rank,
 )
 
 
@@ -66,12 +67,14 @@ def test_ssrf_and_url_helpers() -> None:
 def test_m3u8_ad_cleaning_and_absolutizing() -> None:
     master = (
         "#EXTM3U\n"
-        "#EXT-X-STREAM-INF:BANDWIDTH=800000\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720\n"
         "low/index.m3u8\n"
-        "#EXT-X-STREAM-INF:BANDWIDTH=3500000\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080\n"
         "high/index.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=3840x2160\n"
+        "uhd4k/index.m3u8\n"
     )
-    assert extract_best_variant_url(master, "https://cdn.example.com/play/master.m3u8") == "https://cdn.example.com/play/high/index.m3u8"
+    assert extract_best_variant_url(master, "https://cdn.example.com/play/master.m3u8") == "https://cdn.example.com/play/uhd4k/index.m3u8"
 
     # 模拟采集站标准正片 + 中间插播 15 秒不同域名赌博广告 + 加密 Key 相对路径
     lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10", '#EXT-X-KEY:METHOD=AES-128,URI="enc.key"']
@@ -147,6 +150,11 @@ def test_vod_search_ranking_and_family_filter() -> None:
     assert category_matches_filter(301, 301)
     assert not category_matches_filter(101, 2)
 
+    assert vod_quality_rank("4K臻彩")[0] > vod_quality_rank("蓝光1080P")[0]
+    assert vod_quality_rank("蓝光1080P")[0] > vod_quality_rank("HD中字")[0]
+    assert vod_quality_rank("HD中字")[0] > vod_quality_rank("正片")[0]
+    assert vod_quality_rank("正片")[0] > vod_quality_rank("TC抢先版")[0]
+
 
 def test_tvbox_json_relaxed_parse_and_extract() -> None:
     raw = """
@@ -181,6 +189,7 @@ def test_end_to_end_crawl_probe_vod_and_m3u8(tmp_path: Path) -> None:
                     "vod_id": 1001,
                     "vod_name": "三国演义",
                     "type_name": "国产剧",
+                    "vod_area": "中国大陆",
                     "vod_year": "2010",
                     "vod_remarks": "全95集",
                     "vod_pic": f"{base}/cover.jpg",
@@ -210,7 +219,19 @@ def test_end_to_end_crawl_probe_vod_and_m3u8(tmp_path: Path) -> None:
                 matched = [items[1]]
             else:
                 matched = items
-            return web.json_response({"code": 1, "page": 1, "pagecount": 1, "list": matched})
+            return web.json_response({
+                "code": 1,
+                "page": 1,
+                "pagecount": 1,
+                "class": [
+                    {"type_id": 13, "type_name": "国产剧"},
+                    {"type_id": 6, "type_name": "动作片"},
+                ],
+                "list": matched,
+            })
+
+        async def mock_ts_segment(request: web.Request) -> web.Response:
+            return web.Response(body=b"\x47" + b"\x00" * 187 + b"\x47" + b"\x00" * 187, content_type="video/mp2t")
 
         async def mock_m3u8(request: web.Request) -> web.Response:
             lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10"]
@@ -243,6 +264,7 @@ def test_end_to_end_crawl_probe_vod_and_m3u8(tmp_path: Path) -> None:
         up_app.router.add_get("/api.php/provide/vod/", mock_cms)
         up_app.router.add_get("/media/sgyy.m3u8", mock_m3u8)
         up_app.router.add_get("/media/other.m3u8", mock_m3u8)
+        up_app.router.add_get("/media/{seg:.+\\.ts}", mock_ts_segment)
         up_app.router.add_get("/live.m3u", mock_live_list)
         up_app.router.add_get("/media/live_cctv1.m3u8", mock_live_stream)
 
@@ -333,7 +355,24 @@ def test_end_to_end_crawl_probe_vod_and_m3u8(tmp_path: Path) -> None:
                     assert all(it["vod_name"] != "测试不良片" for it in data["list"])
                     vid = first["vod_id"]
                     play_url = first["vod_play_url"].split("#")[0].split("$", 1)[1]
-                    assert "/tv/m3u8?" in play_url
+                    assert "/tv/play.m3u8?" in play_url
+
+                # 验证精准分类 + 地区 + 年份筛选（命中 SQLite 片库毫秒返回）
+                async with client.get(
+                    f"{hub_base}/tv/vod/test-tv-key/api.php/provide/vod/?ac=detail&t=201&area=大陆&year=2010"
+                ) as r:
+                    assert r.status == 200
+                    fdoc = await r.json()
+                    assert len(fdoc["list"]) == 1
+                    assert fdoc["list"][0]["vod_name"] == "三国演义"
+
+                # 验证不匹配年份返回空而非胡乱返回无关片单
+                async with client.get(
+                    f"{hub_base}/tv/vod/test-tv-key/api.php/provide/vod/?ac=detail&t=201&year=2026"
+                ) as r:
+                    assert r.status == 200
+                    fdoc2 = await r.json()
+                    assert len(fdoc2["list"]) == 0
 
                 # 验证按 ids 查详情 O(1) 命中缓存
                 async with client.get(

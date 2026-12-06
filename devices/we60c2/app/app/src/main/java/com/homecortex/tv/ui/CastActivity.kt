@@ -47,8 +47,8 @@ class CastActivity : AppCompatActivity() {
             val outerRing = View(this@CastActivity).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#0C38BDF8"))
-                    setStroke(d(1), Color.parseColor("#2438BDF8"))
+                    setColor(Color.parseColor("#14E5A04B"))
+                    setStroke(d(1), Color.parseColor("#33E5A04B"))
                 }
             }
             val core = ImageView(this@CastActivity).apply {
@@ -56,8 +56,8 @@ class CastActivity : AppCompatActivity() {
                 setPadding(d(26), d(26), d(26), d(26))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#182436"))
-                    setStroke(d(2), Color.parseColor("#38BDF8"))
+                    setColor(Color.parseColor("#181C26"))
+                    setStroke(d(2), Color.parseColor("#E5A04B"))
                 }
             }
             addView(outerRing, FrameLayout.LayoutParams(d(146), d(146), Gravity.CENTER))

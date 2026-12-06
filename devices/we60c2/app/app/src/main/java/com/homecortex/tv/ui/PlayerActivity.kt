@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -33,7 +34,10 @@ import com.google.android.exoplayer2.audio.AudioAttributes
 import com.google.android.exoplayer2.ext.okhttp.OkHttpDataSource
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory
 import com.google.android.exoplayer2.source.hls.HlsMediaSource
+import com.google.android.exoplayer2.trackselection.DefaultTrackSelector
+import com.google.android.exoplayer2.ui.AspectRatioFrameLayout
 import com.google.android.exoplayer2.ui.StyledPlayerView
+import com.google.android.exoplayer2.video.VideoSize
 import com.homecortex.tv.HomeCortexApp
 import com.homecortex.tv.R
 import com.homecortex.tv.model.Episode
@@ -78,6 +82,20 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
     private lateinit var vodDrawerTitle: TextView
     private lateinit var vodEpisodeRv: RecyclerView
 
+    // Right-side translucent Settings drawer (Aspect Ratio + Quality/Source Line Switch)
+    private lateinit var settingsDrawer: LinearLayout
+    private lateinit var settingsQualityTv: TextView
+    private lateinit var settingsContentBox: LinearLayout
+
+    private var currentVideoWidth: Int = 0
+    private var currentVideoHeight: Int = 0
+    private var resizeModeIndex: Int = 0 // 0=原始比例(FIT), 1=全屏拉伸(FILL), 2=等比铺满(ZOOM)
+
+    companion object {
+        private const val PREFS_PLAYER = "hc_player_prefs"
+        private const val KEY_RESIZE_MODE = "resize_mode_idx"
+    }
+
     private var currentMode: String = "url"
     private var currentTitle: String = ""
     private var currentUrl: String = ""
@@ -91,10 +109,18 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
     private var vodItem: VodItem? = null
     private var vodEpisodes: List<Episode> = emptyList()
     private var episodeIndex: Int = 0
+    private var vodLineKeys: List<String> = emptyList()
+    private var vodLineIndex: Int = 0
+    private var vodFailoverAttempts: Int = 0
 
     private val hideOsdRunnable = Runnable { osdPanel.visibility = View.GONE }
     private val hideToastRunnable = Runnable { voiceToastView.visibility = View.GONE }
     private val hideDrawerRunnable = Runnable { closeAllDrawers() }
+    private val vodStallWatchdog = Runnable {
+        if (currentMode == "vod" && exoPlayer?.playbackState == Player.STATE_BUFFERING) {
+            tryFailoverVodLine("线路缓冲缓慢")
+        }
+    }
     private val liveStallWatchdog = Runnable {
         if (currentMode == "live" && liveChannels.isNotEmpty() && exoPlayer?.playbackState == Player.STATE_BUFFERING) {
             val ch = liveChannels[liveIndex]
@@ -117,6 +143,9 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        resizeModeIndex = getSharedPreferences(PREFS_PLAYER, MODE_PRIVATE)
+            .getInt(KEY_RESIZE_MODE, 0)
+            .coerceIn(0, 2)
         setContentView(buildLayout())
         initPlayer()
         PlayerBus.activePlayer = this
@@ -202,6 +231,7 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             useController = false
             keepScreenOn = true
             isFocusable = false
+            resizeMode = resizeModeForIndex(resizeModeIndex)
         }
         root.addView(
             playerView,
@@ -354,6 +384,49 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START)
         )
 
+        // 7. Right-Side Translucent Settings Drawer (画面比例 & 高清片源线路切换)
+        settingsDrawer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.RIGHT_LEFT,
+                intArrayOf(Color.parseColor("#F4090C13"), Color.parseColor("#E60F1420"))
+            )
+            setPadding(d(22), d(26), d(22), d(24))
+            visibility = View.GONE
+
+            addView(TextView(this@PlayerActivity).apply {
+                text = "播放设置"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(d(6), 0, d(6), d(4))
+            })
+            settingsQualityTv = TextView(this@PlayerActivity).apply {
+                text = "当前画质：检测中..."
+                setTextColor(TvUiKit.COLOR_GOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(d(6), 0, d(6), d(14))
+            }
+            addView(settingsQualityTv)
+
+            val scroll = ScrollView(this@PlayerActivity).apply {
+                isVerticalScrollBarEnabled = false
+            }
+            settingsContentBox = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            scroll.addView(
+                settingsContentBox,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            addView(scroll, LinearLayout.LayoutParams(d(320), 0, 1f))
+        }
+        root.addView(
+            settingsDrawer,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END)
+        )
+
         return root
     }
 
@@ -367,12 +440,23 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             .setBufferDurationsMs(15_000, 50_000, 1_500, 2_500)
             .build()
 
+        // 显式锁定最高可用画质/4K 轨道（不超过硬件解码器能力上限，避免自适应起播误选低清档位）
+        val trackSelector = DefaultTrackSelector(this).apply {
+            setParameters(
+                buildUponParameters()
+                    .setForceHighestSupportedBitrate(true)
+                    .setMaxVideoSize(3840, 2160)
+                    .setExceedRendererCapabilitiesIfNecessary(false)
+            )
+        }
+
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.CONTENT_TYPE_MOVIE)
             .build()
 
         exoPlayer = ExoPlayer.Builder(this, renderers)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .build()
             .also { player ->
@@ -381,6 +465,19 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                 playerView.player = player
                 player.playWhenReady = true
                 player.addListener(object : Player.Listener {
+                    override fun onVideoSizeChanged(videoSize: VideoSize) {
+                        if (videoSize.width > 0 && videoSize.height > 0) {
+                            currentVideoWidth = videoSize.width
+                            currentVideoHeight = videoSize.height
+                            if (osdPanel.visibility == View.VISIBLE) {
+                                showOsd()
+                            }
+                            if (settingsDrawer.visibility == View.VISIBLE) {
+                                settingsQualityTv.text = buildQualitySubtitle()
+                            }
+                        }
+                    }
+
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         when (playbackState) {
                             Player.STATE_BUFFERING -> {
@@ -389,16 +486,22 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                                 if (currentMode == "live") {
                                     handler.removeCallbacks(liveStallWatchdog)
                                     handler.postDelayed(liveStallWatchdog, 8_000L)
+                                } else if (currentMode == "vod") {
+                                    handler.removeCallbacks(vodStallWatchdog)
+                                    handler.postDelayed(vodStallWatchdog, 10_000L)
                                 }
                             }
                             Player.STATE_READY -> {
                                 handler.removeCallbacks(liveStallWatchdog)
+                                handler.removeCallbacks(vodStallWatchdog)
                                 loadingBox.visibility = View.GONE
                                 liveFailoverAttempts = 0
+                                vodFailoverAttempts = 0
                                 syncPlaybackState()
                             }
                             Player.STATE_ENDED -> {
                                 handler.removeCallbacks(liveStallWatchdog)
+                                handler.removeCallbacks(vodStallWatchdog)
                                 loadingBox.visibility = View.GONE
                                 if (currentMode == "vod" && episodeIndex + 1 < vodEpisodes.size) {
                                     switchEpisode(1)
@@ -406,6 +509,7 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                             }
                             Player.STATE_IDLE -> {
                                 handler.removeCallbacks(liveStallWatchdog)
+                                handler.removeCallbacks(vodStallWatchdog)
                                 loadingBox.visibility = View.GONE
                             }
                         }
@@ -413,6 +517,7 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
 
                     override fun onPlayerError(error: PlaybackException) {
                         handler.removeCallbacks(liveStallWatchdog)
+                        handler.removeCallbacks(vodStallWatchdog)
                         Log.w("PlayerActivity", "ExoPlayer error ($currentUrl): ${error.errorCodeName} ${error.message}")
                         if (currentMode == "live" && liveChannels.isNotEmpty()) {
                             val ch = liveChannels[liveIndex]
@@ -423,9 +528,13 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                                 playMediaUrl(ch.urls[liveLineIndex], ch.headers, 0L)
                                 return
                             }
+                        } else if (currentMode == "vod") {
+                            if (tryFailoverVodLine("当前线路异常")) {
+                                return
+                            }
                         }
                         loadingBox.visibility = View.GONE
-                        showVoiceToast("当前线路无法播放，按右键换线或按确认选台")
+                        showVoiceToast("当前线路暂时无法播放，请重试或换台")
                     }
                 })
             }
@@ -443,6 +552,12 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         vodItem = req.vodItem
         vodEpisodes = req.vodEpisodes
         episodeIndex = req.episodeIndex.coerceIn(0, (req.vodEpisodes.size - 1).coerceAtLeast(0))
+        vodLineKeys = req.vodItem?.playGroups?.entries?.filter { it.value.isNotEmpty() }?.map { it.key }.orEmpty()
+        vodLineIndex = vodLineKeys.indexOfFirst { k ->
+            val eps = req.vodItem?.playGroups?.get(k).orEmpty()
+            eps.getOrNull(episodeIndex)?.url == req.url || eps == req.vodEpisodes
+        }.coerceAtLeast(0)
+        vodFailoverAttempts = 0
 
         val targetUrl = when {
             req.mode == "live" && liveChannels.isNotEmpty() -> liveChannels[liveIndex].urls.first()
@@ -456,9 +571,33 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         showOsd()
     }
 
+    /** 点播多线路自动容错切换：保留当前集数与播放进度，无缝切至下一条健康备用线路。 */
+    private fun tryFailoverVodLine(reason: String): Boolean {
+        val item = vodItem ?: return false
+        if (vodLineKeys.size <= 1 || vodFailoverAttempts >= vodLineKeys.size - 1) return false
+        val resumePosMs = (exoPlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
+        repeat(vodLineKeys.size - 1) {
+            vodFailoverAttempts++
+            vodLineIndex = (vodLineIndex + 1) % vodLineKeys.size
+            val nextKey = vodLineKeys[vodLineIndex]
+            val nextEps = item.playGroups[nextKey].orEmpty()
+            if (nextEps.isNotEmpty()) {
+                val safeIdx = episodeIndex.coerceIn(0, nextEps.size - 1)
+                vodEpisodes = nextEps
+                episodeIndex = safeIdx
+                showVoiceToast("${reason}，已自动切至备用线路 ${vodLineIndex + 1}/${vodLineKeys.size}")
+                playMediaUrl(nextEps[safeIdx].url, item.headers, resumePosMs)
+                return true
+            }
+        }
+        return false
+    }
+
     private fun playMediaUrl(url: String, headers: Map<String, String>, startPosMs: Long) {
         val player = exoPlayer ?: return
         currentUrl = url
+        currentVideoWidth = 0
+        currentVideoHeight = 0
         loadingLabel.text = if (currentMode == "live") "正在切换：$currentTitle" else "缓冲中..."
         loadingBox.visibility = View.VISIBLE
 
@@ -470,7 +609,7 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             .setDefaultRequestProperties(mergedHeaders)
 
         val mediaItem = MediaItem.fromUri(url)
-        val mediaSource = if (url.contains(".m3u8", ignoreCase = true)) {
+        val mediaSource = if (url.contains("m3u8", ignoreCase = true)) {
             HlsMediaSource.Factory(dataSourceFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
@@ -551,10 +690,183 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         handler.removeCallbacks(hideDrawerRunnable)
         liveDrawer.visibility = View.GONE
         vodDrawer.visibility = View.GONE
+        settingsDrawer.visibility = View.GONE
     }
 
     private fun isDrawerOpen(): Boolean =
-        liveDrawer.visibility == View.VISIBLE || vodDrawer.visibility == View.VISIBLE
+        liveDrawer.visibility == View.VISIBLE ||
+            vodDrawer.visibility == View.VISIBLE ||
+            settingsDrawer.visibility == View.VISIBLE
+
+    // ==================== RIGHT-SIDE SETTINGS DRAWER (ASPECT RATIO & QUALITY/LINE) ====================
+
+    private fun resizeModeForIndex(idx: Int): Int = when (idx) {
+        1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+        2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+    }
+
+    private fun resizeModeLabel(idx: Int): String = when (idx) {
+        1 -> "全屏拉伸（消黑边）"
+        2 -> "等比铺满（无变形）"
+        else -> "原始比例"
+    }
+
+    private fun formatQualityBadge(w: Int, h: Int): String {
+        if (w <= 0 || h <= 0) return ""
+        val tier = when {
+            h >= 2000 || w >= 3600 -> "4K"
+            h >= 1000 -> "1080P"
+            h >= 700 -> "720P"
+            else -> "标清"
+        }
+        return "$tier · ${w}×${h}"
+    }
+
+    private fun buildQualitySubtitle(): String {
+        val q = formatQualityBadge(currentVideoWidth, currentVideoHeight)
+        return if (q.isNotBlank()) "当前实测画质：$q" else "当前实测画质：解码检测中..."
+    }
+
+    private fun applyResizeMode(idx: Int, showToast: Boolean = true) {
+        resizeModeIndex = idx.coerceIn(0, 2)
+        playerView.resizeMode = resizeModeForIndex(resizeModeIndex)
+        getSharedPreferences(PREFS_PLAYER, MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_RESIZE_MODE, resizeModeIndex)
+            .apply()
+        if (showToast) {
+            showVoiceToast("画面比例：${resizeModeLabel(resizeModeIndex)}")
+        }
+        if (settingsDrawer.visibility == View.VISIBLE) {
+            populateSettingsDrawer(focusFirst = false)
+        }
+    }
+
+    private fun switchVodLineManual(targetIndex: Int) {
+        val item = vodItem ?: return
+        if (targetIndex !in vodLineKeys.indices) return
+        val key = vodLineKeys[targetIndex]
+        val eps = item.playGroups[key].orEmpty()
+        if (eps.isEmpty()) return
+        val resumePosMs = (exoPlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
+        vodLineIndex = targetIndex
+        vodFailoverAttempts = 0
+        val safeEpIdx = episodeIndex.coerceIn(0, eps.size - 1)
+        vodEpisodes = eps
+        episodeIndex = safeEpIdx
+        closeAllDrawers()
+        showVoiceToast("已切换源：$key")
+        playMediaUrl(eps[safeEpIdx].url, item.headers, resumePosMs)
+        showOsd()
+    }
+
+    private fun switchLiveLineManual(targetIndex: Int) {
+        if (currentMode != "live" || liveChannels.isEmpty()) return
+        val ch = liveChannels[liveIndex]
+        if (targetIndex !in ch.urls.indices) return
+        liveLineIndex = targetIndex
+        liveFailoverAttempts = 0
+        closeAllDrawers()
+        showVoiceToast("已切换线路 ${liveLineIndex + 1}/${ch.urls.size}")
+        playMediaUrl(ch.urls[liveLineIndex], ch.headers, 0L)
+        showOsd()
+    }
+
+    private fun openSettingsDrawer() {
+        closeAllDrawers()
+        osdPanel.visibility = View.GONE
+        settingsQualityTv.text = buildQualitySubtitle()
+        populateSettingsDrawer(focusFirst = true)
+        settingsDrawer.visibility = View.VISIBLE
+        resetDrawerAutoHide()
+    }
+
+    private fun populateSettingsDrawer(focusFirst: Boolean) {
+        val d = { v: Int -> TvUiKit.dp(this, v) }
+        settingsContentBox.removeAllViews()
+        var firstFocusView: View? = null
+
+        fun addSectionHeader(title: String, topMarginDp: Int) {
+            settingsContentBox.addView(TextView(this).apply {
+                text = title
+                setTextColor(TvUiKit.COLOR_TEXT_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(d(8), d(topMarginDp), d(8), d(6))
+            })
+        }
+
+        fun addOptionRow(label: String, active: Boolean, onClick: () -> Unit): TextView {
+            val tv = TextView(this).apply {
+                text = if (active) "●  $label" else label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(d(14), d(11), d(14), d(11))
+                isFocusable = true
+                isFocusableInTouchMode = true
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(d(2), d(3), d(2), d(3))
+                }
+            }
+            styleDrawerItem(tv, focused = false, active = active)
+            tv.setOnFocusChangeListener { _, hasFocus ->
+                styleDrawerItem(tv, focused = hasFocus, active = active)
+                if (hasFocus) resetDrawerAutoHide()
+            }
+            tv.setOnClickListener {
+                resetDrawerAutoHide()
+                onClick()
+            }
+            settingsContentBox.addView(tv)
+            if (active && firstFocusView == null) {
+                firstFocusView = tv
+            }
+            return tv
+        }
+
+        // 1. 画面比例（解决 4:3 老片/标清台左右黑边）
+        addSectionHeader("画面比例（消除左右黑边）", 2)
+        for (i in 0..2) {
+            val row = addOptionRow(resizeModeLabel(i), active = (i == resizeModeIndex)) {
+                applyResizeMode(i, showToast = true)
+            }
+            if (i == 0 && firstFocusView == null) firstFocusView = row
+        }
+
+        // 2. 切换清晰度 / 备用线路（按画质排序，最高清默认在第一位）
+        if (currentMode == "vod" && vodLineKeys.isNotEmpty()) {
+            addSectionHeader("切换画质 / 片源线路（默认最高清）", 16)
+            vodLineKeys.forEachIndexed { idx, lineKey ->
+                val prefix = if (idx == 0) "优先 · " else "备用 · "
+                addOptionRow("$prefix$lineKey", active = (idx == vodLineIndex)) {
+                    switchVodLineManual(idx)
+                }
+            }
+        } else if (currentMode == "live" && liveChannels.isNotEmpty()) {
+            val ch = liveChannels[liveIndex]
+            if (ch.urls.size > 1) {
+                addSectionHeader("切换直播线路（1号线默认最高清）", 16)
+                ch.urls.indices.forEach { idx ->
+                    val label = if (idx == 0) "线路 1（云端最高清优先）" else "线路 ${idx + 1}（备用源）"
+                    addOptionRow(label, active = (idx == liveLineIndex)) {
+                        switchLiveLineManual(idx)
+                    }
+                }
+            }
+        }
+
+        if (focusFirst) {
+            val target = firstFocusView
+            settingsDrawer.post { target?.requestFocus() }
+        }
+    }
 
     private fun resetDrawerAutoHide() {
         handler.removeCallbacks(hideDrawerRunnable)
@@ -700,14 +1012,14 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             cornerRadius = d(10).toFloat()
             when {
                 focused -> setColor(Color.WHITE)
-                active -> setColor(Color.parseColor("#2A38BDF8"))
+                active -> setColor(TvUiKit.COLOR_GOLD_SOFT)
                 else -> setColor(Color.TRANSPARENT)
             }
         }
         tv.setTextColor(
             when {
-                focused -> Color.parseColor("#080C16")
-                active -> Color.parseColor("#38BDF8")
+                focused -> Color.parseColor("#0B0D12")
+                active -> TvUiKit.COLOR_GOLD
                 else -> Color.parseColor("#E2E8F0")
             }
         )
@@ -790,22 +1102,33 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         val pos = (p?.currentPosition ?: 0L).coerceAtLeast(0L)
         val dur = (p?.duration ?: 0L).coerceAtLeast(0L)
 
+        val qualityTag = formatQualityBadge(currentVideoWidth, currentVideoHeight)
+        val qualitySuffix = if (qualityTag.isNotBlank()) "   [$qualityTag]" else ""
+        val ratioSuffix = if (resizeModeIndex != 0) "  ·  ${resizeModeLabel(resizeModeIndex)}" else ""
+
         osdTitle.text = when (currentMode) {
             "vod" -> {
                 val epName = vodEpisodes.getOrNull(episodeIndex)?.name.orEmpty()
-                if (epName.isNotBlank()) "$currentTitle · $epName" else currentTitle
+                val lineName = vodLineKeys.getOrNull(vodLineIndex)?.takeIf { vodLineKeys.size > 1 }
+                val base = if (epName.isNotBlank()) "$currentTitle · $epName" else currentTitle
+                val lineInfo = if (!lineName.isNullOrBlank()) "  ·  $lineName" else ""
+                "$base$lineInfo$qualitySuffix$ratioSuffix"
             }
             "live" -> {
                 val ch = liveChannels.getOrNull(liveIndex)
                 val lineInfo = if (ch != null && ch.urls.size > 1) "  ·  线路 ${liveLineIndex + 1}/${ch.urls.size}" else ""
-                "$currentTitle$lineInfo"
+                "$currentTitle$lineInfo$qualitySuffix$ratioSuffix"
             }
-            else -> currentTitle
+            else -> "$currentTitle$qualitySuffix$ratioSuffix"
         }
         osdSub.text = when (currentMode) {
-            "live" -> "确定/左键 选台  ·  上下 换台  ·  右键 换线路  ·  返回 退出"
-            "vod" -> if (vodEpisodes.size > 1) "左右 快进快退  ·  确定 暂停  ·  上下 选集  ·  返回 退出" else "左右 快进快退  ·  确定 暂停  ·  返回 退出"
-            else -> "左右 快进快退  ·  确定 暂停  ·  返回 退出"
+            "live" -> "确定/左键 选台  ·  上下 换台  ·  右键 换线路  ·  菜单键 画面比例/清晰度"
+            "vod" -> if (vodEpisodes.size > 1) {
+                "左右 快进快退  ·  确定 暂停  ·  上下 选集  ·  菜单键 画面比例/切高清源"
+            } else {
+                "左右 快进快退  ·  确定 暂停  ·  菜单键 画面比例/切高清源  ·  返回 退出"
+            }
+            else -> "左右 快进快退  ·  确定 暂停  ·  菜单键 画面比例  ·  返回 退出"
         }
 
         if (dur > 0) {
@@ -866,6 +1189,13 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                 if (code == KeyEvent.KEYCODE_BACK) {
                     closeAllDrawers()
                     return true
+                }
+                if (settingsDrawer.visibility == View.VISIBLE) {
+                    if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                        closeAllDrawers()
+                        return true
+                    }
+                    return super.dispatchKeyEvent(event)
                 }
                 if (liveDrawer.visibility == View.VISIBLE) {
                     val focused = currentFocus
@@ -938,8 +1268,8 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
                     if (exoPlayer?.playWhenReady == true) pausePlayback() else resumePlayback()
                     return true
                 }
-                KeyEvent.KEYCODE_MENU -> {
-                    if (currentMode == "live") openLiveDrawer() else openVodDrawer()
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_SETTINGS -> {
+                    openSettingsDrawer()
                     return true
                 }
                 KeyEvent.KEYCODE_BACK -> {

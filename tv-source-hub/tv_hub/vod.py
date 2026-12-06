@@ -99,6 +99,26 @@ def build_search_queries(raw_query: str) -> list[str]:
     return candidates
 
 
+def vod_quality_rank(remarks: str, line_name: str = "") -> tuple[int, str]:
+    """根据采集站备注与线路名识别画质等级，避免 TC 枪版/标清抢占 1080P/蓝光首线路。
+
+    返回: (画质等级分 0..5, 简短画质标签)
+    """
+    text = f"{remarks or ''} {line_name or ''}".upper()
+    # 先拦截明确的枪版/抢先/预告，避免误匹配到 "TC高清" 之类夸张文案
+    if any(k in text for k in ("枪版", "抢版", "抢先", "尝鲜", "预告", "HC", "CAM")) or re.search(r"(?<![A-Z])(TC|TS)(?![A-Z])", text):
+        return 0, "抢版"
+    if any(k in text for k in ("4K", "2160P", "UHD")):
+        return 5, "4K"
+    if any(k in text for k in ("蓝光", "原画", "1080P", "1080", "FHD", "REMUX", "超清", "臻彩")):
+        return 4, "1080P"
+    if any(k in text for k in ("高清", "720P", "BD", "HD", "WEB")):
+        return 3, "HD"
+    if any(k in text for k in ("标清", "流畅", "480P", "DVD")) or re.search(r"(?<![A-Z])SD(?![A-Z])", text):
+        return 1, "标清"
+    return 2, ""
+
+
 def compute_vod_id(merge_key: str) -> int:
     """生成稳定且兼容 Android 32 位有符号整数上限的正整数 vod_id（100000 ~ 2000000000）。"""
     digest = hashlib.sha1(merge_key.encode("utf-8")).digest()
@@ -269,13 +289,51 @@ def parse_cms_response(text: str, source_type: str) -> tuple[list[dict[str, Any]
     return videos, classes
 
 
+# 地区筛选同义词表（服务端 + 客户端统一口径）
+AREA_SYNONYMS: dict[str, list[str]] = {
+    "大陆": ["大陆", "内地", "中国大陆", "国产"],
+    "中国大陆": ["大陆", "内地", "中国大陆", "国产"],
+    "香港": ["香港", "中国香港"],
+    "台湾": ["台湾", "中国台湾"],
+    "美国": ["美国", "欧美"],
+    "日本": ["日本", "日韩"],
+    "韩国": ["韩国", "日韩"],
+    "欧洲": ["英国", "法国", "德国", "欧洲", "欧美", "意大利", "西班牙"],
+    "泰国": ["泰国"],
+}
+
+
+def expand_area_terms(area: str) -> list[str]:
+    a = (area or "").strip()
+    if not a or a in ("全部", "全部地区"):
+        return []
+    return AREA_SYNONYMS.get(a, [a])
+
+
+def item_matches_area(item: dict[str, Any], area_terms: list[str]) -> bool:
+    if not area_terms:
+        return True
+    hay = f"{item.get('vod_area') or ''} {item.get('type_name') or ''}".lower()
+    return any(t.lower() in hay for t in area_terms)
+
+
+def item_matches_year(item: dict[str, Any], year: str) -> bool:
+    y = (year or "").strip()
+    if not y or y in ("全部", "全部年份"):
+        return True
+    iy = str(item.get("vod_year") or "").strip()[:4]
+    if y == "更早":
+        return iy.isdigit() and 1950 <= int(iy) <= 2020
+    return iy == y[:4]
+
+
 class VodAggregator:
-    """云端虚拟 MacCMS v10 聚合引擎。"""
+    """云端虚拟 MacCMS v10 聚合引擎（支持精准分类映射、地区/年份筛选与 SQLite 持久化片库）。"""
 
     def __init__(self, cfg: HubConfig, store: HubStore) -> None:
         self.cfg = cfg
         self.store = store
-        # 轻量内存 TTL 缓存: cache_key -> (expires_at, response_dict)
+        # L1 轻量内存 TTL 缓存: cache_key -> (expires_at, response_dict)
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def clear_cache(self) -> None:
@@ -291,17 +349,17 @@ class VodAggregator:
         return None
 
     def _set_cached(self, key: str, value: dict[str, Any], ttl_sec: float) -> None:
-        if len(self._cache) > 256:
+        if len(self._cache) > 512:
             now = time.monotonic()
             expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
             for k in expired:
                 self._cache.pop(k, None)
-            if len(self._cache) > 256:
+            if len(self._cache) > 512:
                 self._cache.clear()
         self._cache[key] = (time.monotonic() + ttl_sec, value)
 
     def _wrap_play_url(self, raw_url: str, public_base: str) -> str:
-        """若启用 M3U8 去广告改写且目标为 m3u8，包装为带 HMAC 签名的轻量文本改写地址。"""
+        """若启用 M3U8 去广告改写且目标为 m3u8，包装为带 .m3u8 后缀与 HMAC 签名的代理地址。"""
         if not self.cfg.enable_m3u8_proxy:
             return raw_url
         low = raw_url.lower()
@@ -309,7 +367,31 @@ class VodAggregator:
             return raw_url
         enc_u, exp, sig = sign_proxy_url(raw_url, self.cfg.hmac_secret, self.cfg.m3u8_proxy_ttl_sec)
         base = (public_base or self.cfg.public_base_url).rstrip("/")
-        return f"{base}/tv/m3u8?u={quote(enc_u, safe='')}&exp={exp}&sig={sig}"
+        # 路径以 .m3u8 结尾，保证 ExoPlayer/HlsMediaSource 和任意 TVBox 壳 100% 识别为 HLS 流
+        return f"{base}/tv/play.m3u8?u={quote(enc_u, safe='')}&exp={exp}&sig={sig}"
+
+    def _rewrap_cached_item(self, item: dict[str, Any], public_base: str) -> dict[str, Any]:
+        """对持久化片库取出的影片动态刷新带新有效期的 HMAC 代理签名，避免老签名过期。"""
+        play_url = str(item.get("vod_play_url") or "")
+        if not play_url or not self.cfg.enable_m3u8_proxy:
+            return item
+        # 如果已存的是原始直连 URL（catalog 存原始地址），动态包装成最新带签名的 /tv/play.m3u8
+        groups = play_url.split("$$$")
+        new_groups: list[str] = []
+        for grp in groups:
+            eps_out: list[str] = []
+            for raw_ep in grp.split("#"):
+                if "$" in raw_ep:
+                    ep_n, ep_u = raw_ep.split("$", 1)
+                    if "/tv/play.m3u8?" not in ep_u and "/tv/m3u8?" not in ep_u:
+                        ep_u = self._wrap_play_url(ep_u, public_base)
+                    eps_out.append(f"{ep_n}${ep_u}")
+                else:
+                    eps_out.append(raw_ep)
+            new_groups.append("#".join(eps_out))
+        cloned = dict(item)
+        cloned["vod_play_url"] = "$$$".join(new_groups)
+        return cloned
 
     def _active_sources(self, limit: Optional[int] = None) -> list[dict[str, Any]]:
         cap = limit or self.cfg.vod_search_top_n
@@ -355,6 +437,7 @@ class VodAggregator:
         raw_query: str = "",
         core_query: str = "",
         filter_cat_id: Optional[int] = None,
+        wrap_proxy: bool = True,
     ) -> list[dict[str, Any]]:
         merged: dict[str, dict[str, Any]] = {}
 
@@ -386,10 +469,15 @@ class VodAggregator:
                 year = str(v.get("vod_year") or "").strip()
                 merge_key = f"{norm_key}|{year[:4]}" if year[:4].isdigit() else norm_key
 
-                # 选取该源最干净的 1 条直连线路并包装去广告 URL
+                # 选取该源最干净的 1 条直连线路；存入持久化片库时存原始 URL，对外下发时动态签发新 HMAC
                 best_fname, best_eps = tracks[0]
-                wrapped_eps = "#".join(f"{ep_n}${self._wrap_play_url(ep_u, public_base)}" for ep_n, ep_u in best_eps)
-                line_label = f"{src_name}-{best_fname}" if best_fname and best_fname != src_name else src_name
+                if wrap_proxy:
+                    wrapped_eps = "#".join(f"{ep_n}${self._wrap_play_url(ep_u, public_base)}" for ep_n, ep_u in best_eps)
+                else:
+                    wrapped_eps = "#".join(f"{ep_n}${ep_u}" for ep_n, ep_u in best_eps)
+                q_rank, q_tag = vod_quality_rank(remarks, best_fname)
+                base_label = f"{src_name}-{best_fname}" if best_fname and best_fname != src_name else src_name
+                line_label = f"{base_label}({q_tag})" if q_tag and q_tag.upper() not in base_label.upper() else base_label
 
                 entry = merged.get(merge_key)
                 if entry is None:
@@ -412,14 +500,19 @@ class VodAggregator:
                         "_merge_key": merge_key,
                         "_lines": [],
                         "_max_eps": len(best_eps),
+                        "_best_q_rank": q_rank,
                         "_best_src_score": src_score,
                     }
                     merged[merge_key] = entry
 
-                # 合并多条健康线路（按源延迟与质量排序，同一源不重复加）
-                existing_labels = {ln[2] for ln in entry["_lines"]}
+                # 合并多条健康线路（画质等级优先 → 源延迟 → 健康评分，同一源不重复加）
+                existing_labels = {ln[3] for ln in entry["_lines"]}
                 if line_label not in existing_labels and len(entry["_lines"]) < 6:
-                    entry["_lines"].append((src_latency, -src_score, line_label, wrapped_eps))
+                    entry["_lines"].append((-q_rank, src_latency, -src_score, line_label, wrapped_eps))
+                if q_rank > entry["_best_q_rank"]:
+                    entry["_best_q_rank"] = q_rank
+                    if remarks:
+                        entry["vod_remarks"] = remarks
                 if len(best_eps) > entry["_max_eps"]:
                     entry["_max_eps"] = len(best_eps)
                     if remarks:
@@ -429,9 +522,9 @@ class VodAggregator:
 
         built: list[dict[str, Any]] = []
         for entry in merged.values():
-            lines = sorted(entry["_lines"], key=lambda x: (x[0], x[1]))
-            entry["vod_play_from"] = "$$$".join(x[2] for x in lines)
-            entry["vod_play_url"] = "$$$".join(x[3] for x in lines)
+            lines = sorted(entry["_lines"], key=lambda x: (x[0], x[1], x[2]))
+            entry["vod_play_from"] = "$$$".join(x[3] for x in lines)
+            entry["vod_play_url"] = "$$$".join(x[4] for x in lines)
             if raw_query:
                 rel = score_title_relevance(
                     raw_query,
@@ -455,6 +548,84 @@ class VodAggregator:
 
         return built[:40]
 
+    async def fetch_upstream_for_category(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        filter_cat_id: Optional[int],
+        page: int = 1,
+        max_sources: int = 4,
+    ) -> list[dict[str, Any]]:
+        """按精准上游 type_id 并发拉取指定分类的一页影片，合并后写入持久化片库索引（存原始直连地址）。"""
+        sources = self._active_sources(max_sources)
+        if not sources:
+            return []
+
+        tasks = []
+        for src in sources:
+            sid = int(src["id"])
+            if filter_cat_id is not None:
+                up_tids = self.store.get_upstream_type_ids(sid, filter_cat_id)
+                if up_tids:
+                    for up_tid in up_tids[:2]:
+                        tasks.append(
+                            self._query_single_source(
+                                session,
+                                src,
+                                {"ac": "detail", "t": up_tid, "pg": page},
+                                timeout_sec=self.cfg.vod_search_timeout_sec + 1.0,
+                            )
+                        )
+                else:
+                    tasks.append(
+                        self._query_single_source(
+                            session,
+                            src,
+                            {"ac": "detail", "pg": page},
+                            timeout_sec=self.cfg.vod_search_timeout_sec + 1.0,
+                        )
+                    )
+            else:
+                tasks.append(
+                    self._query_single_source(
+                        session,
+                        src,
+                        {"ac": "detail", "pg": page},
+                        timeout_sec=self.cfg.vod_search_timeout_sec + 1.0,
+                    )
+                )
+
+        raw_results = await asyncio.gather(*tasks, return_exceptions=False) if tasks else []
+        # 同时把抓到的全部合法影片也沉淀进片库（不丢弃同页里的其他分类热片），再过滤返回当前请求的分类
+        all_items_raw = self._merge_and_build_items(
+            raw_results,
+            public_base="",
+            filter_cat_id=None,
+            wrap_proxy=False,
+        )
+        if all_items_raw:
+            self.store.upsert_vod_catalog_items(all_items_raw, _STD_CAT_PID)
+        if filter_cat_id is None:
+            return all_items_raw
+        return [it for it in all_items_raw if category_matches_filter(int(it["type_id"]), filter_cat_id)]
+
+    async def prewarm_catalog(self, session: aiohttp.ClientSession) -> dict[str, Any]:
+        """后台定时预热核心家庭分类（含最新页 + 历史年份深页采样），保证各地区/年份筛选均秒出满屏。"""
+        hot_cats = [101, 102, 103, 104, 105, 106, 201, 202, 203, 204, 205, 301, 302, 303, 304, 4, 5]
+        added_total = 0
+        batches = 0
+        for cid in hot_cats:
+            # 热门大类多采样几个历史深页（覆盖 2025 / 2024 / 2023 / 经典老片）
+            pages = (1, 2, 12, 28) if cid in (101, 102, 104, 106, 201, 203, 204, 301, 302, 303) else (1, 2)
+            for pg in pages:
+                try:
+                    items = await self.fetch_upstream_for_category(session, filter_cat_id=cid, page=pg, max_sources=4)
+                    added_total += len(items)
+                    batches += 1
+                except Exception as exc:
+                    log.debug("预热分类 %s pg=%d 告警: %s", cid, pg, exc)
+        return {"prewarmed_batches": batches, "items_seen": added_total, "catalog_total": self.store.vod_catalog_count()}
+
     async def handle_cms_request(
         self,
         session: aiohttp.ClientSession,
@@ -464,19 +635,21 @@ class VodAggregator:
         ids: str = "",
         t: str = "",
         pg: str = "1",
+        area: str = "",
+        year: str = "",
         public_base: str = "",
     ) -> dict[str, Any]:
-        """处理标准 MacCMS v10 JSON 请求（同时兼容 ac=list / ac=videolist / ac=detail）。"""
-        action = (ac or "list").strip().lower()
+        """处理标准 MacCMS v10 JSON 请求（支持精准分类映射、area/year 筛选与三层缓存）。"""
         try:
             page = max(1, int(pg or "1"))
         except ValueError:
             page = 1
+        pub = public_base or self.cfg.public_base_url
 
         # 1. 按 ids 查详情（O(1) 命中缓存，毫秒级返回）
         if ids.strip():
             id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()]
-            items = self.store.get_vod_items_by_ids(id_list)
+            items = [self._rewrap_cached_item(it, pub) for it in self.store.get_vod_items_by_ids(id_list)]
             return {
                 "code": 1,
                 "msg": "数据列表",
@@ -492,7 +665,7 @@ class VodAggregator:
         if wd.strip():
             queries = build_search_queries(wd)
             core_q = queries[-1] if queries else wd.strip()
-            cache_key = f"wd:{wd.strip().lower()}:{page}:{public_base}"
+            cache_key = f"wd:{wd.strip().lower()}:{page}:{pub}"
             cached = self._get_cached(cache_key)
             if cached is not None:
                 return cached
@@ -510,7 +683,6 @@ class VodAggregator:
                     "class": STANDARD_CATEGORIES,
                 }
 
-            # 并行检索原词；若清洗后有更干净的核心词（如“新版三国演义” -> “三国演义”），同步并发搜核心词
             tasks = []
             for src in sources:
                 tasks.append(
@@ -533,65 +705,98 @@ class VodAggregator:
                     )
 
             raw_results = await asyncio.gather(*tasks, return_exceptions=False)
-            items = self._merge_and_build_items(
+            raw_items = self._merge_and_build_items(
                 raw_results,
-                public_base=public_base or self.cfg.public_base_url,
+                public_base="",
                 raw_query=wd.strip(),
                 core_query=core_q,
+                wrap_proxy=False,
             )
-            self.store.put_vod_items(items, ttl_sec=86400)
-            clean_items = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
+            if raw_items:
+                self.store.put_vod_items(raw_items, ttl_sec=86400)
+                self.store.upsert_vod_catalog_items(raw_items, _STD_CAT_PID)
 
+            wrapped_items = [
+                self._rewrap_cached_item({k: v for k, v in it.items() if not k.startswith("_")}, pub)
+                for it in raw_items
+            ]
             resp = {
                 "code": 1,
                 "msg": "数据列表",
                 "page": page,
                 "pagecount": 1,
                 "limit": "20",
-                "total": len(clean_items),
-                "list": clean_items,
+                "total": len(wrapped_items),
+                "list": wrapped_items,
                 "class": STANDARD_CATEGORIES,
             }
-            if clean_items:
+            if wrapped_items:
                 self._set_cached(cache_key, resp, ttl_sec=300.0)
             return resp
 
-        # 3. 首页 / 分类浏览（ac=list / ac=videolist / ac=detail + 可选 t=1..6）
+        # 3. 首页 / 分类浏览 + 精准 area/year 筛选（L1 内存 -> L2 SQLite 片库索引 -> L3 上游按真实 type_id 回源补页）
         filter_cat_id: Optional[int] = int(t) if t.strip().isdigit() and int(t) in _STD_CAT_NAME else None
-        cache_key = f"cat:{filter_cat_id or 0}:{page}:{public_base}"
+        area_clean = (area or "").strip()
+        year_clean = (year or "").strip()
+        area_terms = expand_area_terms(area_clean)
+        page_size = 24
+
+        cache_key = f"cat:{filter_cat_id or 0}:{area_clean}:{year_clean}:{page}:{pub}"
         cached = self._get_cached(cache_key)
         if cached is not None:
             return cached
 
-        sources = self._active_sources(min(4, self.cfg.vod_search_top_n))
-        tasks = [
-            self._query_single_source(
-                session,
-                src,
-                {"ac": "detail", "pg": page},
-                timeout_sec=self.cfg.vod_search_timeout_sec + 0.8,
-            )
-            for src in sources
-        ]
-        raw_results = await asyncio.gather(*tasks, return_exceptions=False) if tasks else []
-        items = self._merge_and_build_items(
-            raw_results,
-            public_base=public_base or self.cfg.public_base_url,
-            filter_cat_id=filter_cat_id,
+        cat_items, total_in_db = self.store.query_vod_catalog(
+            cat_id=filter_cat_id,
+            area_terms=area_terms,
+            year=year_clean,
+            page=page,
+            page_size=page_size,
         )
-        self.store.put_vod_items(items, ttl_sec=86400)
-        clean_items = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
+
+        # 若 SQLite 索引不足半页（如刚冷启动、或特定历史年份组合），实时按上游精确 type_id + 年份深页并发回源补齐
+        if len(cat_items) < 12:
+            if year_clean == "2025":
+                fetch_pages = [page, 6, 12]
+            elif year_clean == "2024":
+                fetch_pages = [15, 28, 45]
+            elif year_clean == "2023":
+                fetch_pages = [30, 55, 80]
+            elif year_clean in ("2022", "2021", "更早"):
+                fetch_pages = [50, 90, 140]
+            elif area_terms:
+                fetch_pages = [page, page + 2, page + 5]
+            else:
+                fetch_pages = [page]
+
+            await asyncio.gather(*(
+                self.fetch_upstream_for_category(session, filter_cat_id=filter_cat_id, page=fp, max_sources=4)
+                for fp in fetch_pages
+            ))
+            cat_items, total_in_db = self.store.query_vod_catalog(
+                cat_id=filter_cat_id,
+                area_terms=area_terms,
+                year=year_clean,
+                page=page,
+                page_size=page_size,
+            )
+
+        wrapped_items = [self._rewrap_cached_item(it, pub) for it in cat_items]
+        pagecount = max(1, (total_in_db + page_size - 1) // page_size)
+        # 无筛选且上游还有更多页时允许前端继续向下翻页触发实时补页
+        if not area_terms and (not year_clean or year_clean in ("全部", "全部年份")):
+            pagecount = max(pagecount, page + 1 if wrapped_items else page)
 
         resp = {
             "code": 1,
             "msg": "数据列表",
             "page": page,
-            "pagecount": 20 if clean_items else 1,
-            "limit": "20",
-            "total": len(clean_items) * 20 if clean_items else 0,
-            "list": clean_items,
+            "pagecount": pagecount,
+            "limit": str(page_size),
+            "total": max(total_in_db, len(wrapped_items)),
+            "list": wrapped_items,
             "class": STANDARD_CATEGORIES,
         }
-        if clean_items:
-            self._set_cached(cache_key, resp, ttl_sec=600.0)
+        if wrapped_items:
+            self._set_cached(cache_key, resp, ttl_sec=300.0)
         return resp

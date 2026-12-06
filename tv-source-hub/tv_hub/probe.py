@@ -14,9 +14,16 @@ import aiohttp
 from .config import GROUP_PRIORITY, HubConfig
 from .crawler import SourceCrawler
 from .live import build_live_m3u, write_text_atomic
+from .m3u8 import extract_first_segment_url, fetch_and_clean_m3u8
 from .net import append_query, safe_fetch_text, safe_probe_stream_head
 from .store import HubStore
-from .vod import is_blocked_vod_item, parse_cms_response, parse_play_tracks
+from .vod import (
+    _STD_CAT_PID,
+    is_blocked_vod_item,
+    map_to_standard_category,
+    parse_cms_response,
+    parse_play_tracks,
+)
 
 log = logging.getLogger("tv_hub.probe")
 
@@ -102,13 +109,21 @@ async def ffprobe_stream_info(url: str, *, timeout_sec: float = 6.0) -> tuple[bo
 
 
 class HealthProbeEngine:
-    """统一调度上游爬取、点播三级探活、直播分级测活与防雪崩快照生成。"""
+    """统一调度上游爬取、点播四级探活、分类树索引同步、直播分级测活与防雪崩快照生成。"""
 
-    def __init__(self, cfg: HubConfig, store: HubStore, crawler: SourceCrawler, notifier: Any = None) -> None:
+    def __init__(
+        self,
+        cfg: HubConfig,
+        store: HubStore,
+        crawler: SourceCrawler,
+        notifier: Any = None,
+        vod_aggregator: Any = None,
+    ) -> None:
         self.cfg = cfg
         self.store = store
         self.crawler = crawler
         self.notifier = notifier
+        self.vod_aggregator = vod_aggregator
         self._crawl_lock = asyncio.Lock()
         self._vod_lock = asyncio.Lock()
         self._live_lock = asyncio.Lock()
@@ -138,13 +153,53 @@ class HealthProbeEngine:
         return "#EXTM3U\n"
 
     async def probe_single_vod(self, session: aiohttp.ClientSession, source: dict[str, Any]) -> dict[str, Any]:
-        """点播源三级探活：1. 分类/最新列表 -> 2. 抽样播放地址 -> 3. 验证 m3u8 首包可播。"""
+        """点播源四级探活：
+        1. 拉取分类树 (ac=list) 并同步上游真实 type_id 映射表
+        2. 抽样最新详情列表 (ac=detail)
+        3. 校验首个 M3U8 清单可读（自动穿透 Master Playlist）
+        4. 校验首个真实 .ts 视频分片返回 HTTP 200 且为有效媒体字节
+        """
         sid = int(source["id"])
         base_url = str(source["base_url"])
         stype = str(source.get("source_type") or "cms_json")
         t0 = time.monotonic()
 
         try:
+            # 第一级：同步上游分类树（供精准分类筛选）
+            try:
+                list_url = append_query(base_url, {"ac": "list"})
+                l_status, _, _, l_text = await safe_fetch_text(
+                    session,
+                    list_url,
+                    timeout_sec=5.5,
+                    max_bytes=1 * 1024 * 1024,
+                    allow_private=self.cfg.allow_private_upstream,
+                )
+                if 200 <= l_status < 300:
+                    _, classes = parse_cms_response(l_text, stype)
+                    mappings: list[tuple[str, str, int, int]] = []
+                    for c in classes:
+                        tid = str(c.get("type_id") or "").strip()
+                        tname = str(c.get("type_name") or "").strip()
+                        if not tid or not tname or is_blocked_vod_item(tname, ""):
+                            continue
+                        # 跳过模糊的父级容器（如 "电影" / "连续剧"），或将其归到自身标准父 ID，叶子类直接精确映射到子 ID
+                        if tname in ("电影", "电影片"):
+                            mappings.append((tid, tname, 1, 1))
+                        elif tname in ("电视剧", "连续剧"):
+                            mappings.append((tid, tname, 2, 2))
+                        elif tname in ("动漫", "动漫片", "动画片"):
+                            mappings.append((tid, tname, 3, 3))
+                        else:
+                            std_id = map_to_standard_category(tname, "")
+                            parent_id = _STD_CAT_PID.get(std_id, 0) or std_id
+                            mappings.append((tid, tname, std_id, parent_id))
+                    if mappings:
+                        self.store.replace_source_categories(sid, mappings)
+            except Exception as exc:
+                log.debug("同步点播分类树告警 [%s]: %s", source.get("name"), exc)
+
+            # 第二级：拉取详情抽样
             detail_url = append_query(base_url, {"ac": "detail", "pg": 1})
             status, _, _, text = await safe_fetch_text(
                 session,
@@ -161,7 +216,6 @@ class HealthProbeEngine:
             if not videos:
                 raise ValueError("接口返回空片单")
 
-            # 挑选第一条非过滤且有直连播放地址的样本
             sample_title = ""
             sample_url = ""
             for v in videos[:15]:
@@ -178,20 +232,44 @@ class HealthProbeEngine:
             if not sample_url:
                 raise ValueError("抽样片单未找到可直连播放地址")
 
-            # 第三级：校验抽样流媒体地址首包
+            # 第三+四级：若是 M3U8，穿透解析后抽检第 1 个 .ts 分片真实可下；否则探测直链首包
             stream_ok = False
             stream_err = ""
             try:
-                ok, st_code, _, ctype, prefix, _ = await safe_probe_stream_head(
-                    session,
-                    sample_url,
-                    timeout_sec=5.5,
-                    read_bytes=4096,
-                    allow_private=self.cfg.allow_private_upstream,
-                )
-                stream_ok = ok and _looks_like_playable_stream(ctype, prefix)
-                if not stream_ok:
-                    stream_err = f"抽样流不可播(HTTP {st_code})"
+                if ".m3u8" in sample_url.lower() or "m3u8" in sample_url.lower():
+                    cleaned_m3u8, _ = await fetch_and_clean_m3u8(
+                        session,
+                        sample_url,
+                        allow_private=self.cfg.allow_private_upstream,
+                        timeout_sec=6.0,
+                    )
+                    seg_url = extract_first_segment_url(cleaned_m3u8)
+                    if not seg_url:
+                        stream_err = "M3U8 中未发现有效视频分片"
+                    else:
+                        ok, st_code, _, ctype, prefix, _ = await safe_probe_stream_head(
+                            session,
+                            seg_url,
+                            timeout_sec=5.5,
+                            read_bytes=2048,
+                            allow_private=self.cfg.allow_private_upstream,
+                        )
+                        # 分片可以是 TS/MP4 或 AES 加密分片（排除明显 HTML 错误页即可）
+                        head_low = prefix[:256].decode("utf-8", errors="ignore").lower()
+                        stream_ok = ok and ("<html" not in head_low and "<!doctype" not in head_low)
+                        if not stream_ok:
+                            stream_err = f"首个分片不可读(HTTP {st_code})"
+                else:
+                    ok, st_code, _, ctype, prefix, _ = await safe_probe_stream_head(
+                        session,
+                        sample_url,
+                        timeout_sec=5.5,
+                        read_bytes=4096,
+                        allow_private=self.cfg.allow_private_upstream,
+                    )
+                    stream_ok = ok and _looks_like_playable_stream(ctype, prefix)
+                    if not stream_ok:
+                        stream_err = f"抽样流不可播(HTTP {st_code})"
             except Exception as exc:
                 stream_err = f"抽样流探测失败: {exc}"
 
@@ -256,6 +334,13 @@ class HealthProbeEngine:
             }
             self.store.record_probe_run("vod_probe", started, time.time(), healthy > 0, summary)
             log.info("点播巡检完成: %s", summary)
+            if healthy > 0 and self.vod_aggregator is not None:
+                try:
+                    pw = await self.vod_aggregator.prewarm_catalog(session)
+                    summary["prewarm"] = pw
+                    log.info("片库索引预热完成: %s", pw)
+                except Exception as exc:
+                    log.warning("片库预热告警: %s", exc)
             return summary
 
     async def probe_all_live(self, session: aiohttp.ClientSession) -> dict[str, Any]:
@@ -264,39 +349,61 @@ class HealthProbeEngine:
         async with self._live_lock:
             started = time.time()
             all_streams = self.store.list_live_streams(enabled_only=True)
-            # 按核心频道优先排序并控制单轮最大探测规模，保护 VPS 资源
+
+            def _is_fhd_or_4k(res: str) -> bool:
+                r = (res or "").upper()
+                return "4K" in r or "2160" in r or "1080" in r
+
+            def _looks_like_4k_candidate(st: dict[str, Any]) -> bool:
+                hay = f"{st.get('norm_name') or ''} {st.get('channel_name') or ''} {st.get('url') or ''}".upper()
+                return "4K" in hay or "2160" in hay or "UHD" in hay
+
+            # 核心频道优先；已验证 4K/1080P 优先复检，其次优先探索带 4K 标记或普通 unknown 候选以挖掘 4K/1080P，
+            # 已验证但仅 720P/标清的保底复检但不阻挡后续高清流探测。
             all_streams.sort(
                 key=lambda s: (
-                    GROUP_PRIORITY.get(str(s.get("group_name") or "其他频道"), 90),
-                    0 if s.get("status") == "healthy" else (1 if s.get("status") == "unknown" else 2),
+                    0 if _looks_like_4k_candidate(s) and s.get("status") != "down" else GROUP_PRIORITY.get(str(s.get("group_name") or "其他频道"), 90),
+                    0
+                    if (s.get("status") == "healthy" and _is_fhd_or_4k(str(s.get("resolution") or "")))
+                    else (
+                        1
+                        if s.get("status") == "unknown"
+                        else (2 if s.get("status") == "healthy" else 3)
+                    ),
                     int(s.get("fail_streak") or 0),
                     int(s.get("id") or 0),
                 )
             )
 
-            # 同一个频道最多探测 6 条候选流，总上限 320 条，保证单轮直播巡检快速收工
+            # 核心频道单轮最多探测 10 条候选流（普通频道 6 条），总上限 420 条，兼顾高清挖掘与巡检速度
             per_ch_count: dict[str, int] = {}
             targets: list[dict[str, Any]] = []
             for st in all_streams:
                 norm = str(st["norm_name"])
+                grp_prio = GROUP_PRIORITY.get(str(st.get("group_name") or "其他频道"), 90)
+                ch_cap = 10 if grp_prio <= 20 else 6
                 c = per_ch_count.get(norm, 0)
-                if c >= 6:
+                if c >= ch_cap:
                     continue
                 per_ch_count[norm] = c + 1
                 targets.append(st)
-                if len(targets) >= 320:
+                if len(targets) >= 420:
                     break
 
             http_sem = asyncio.Semaphore(self.cfg.live_probe_concurrency)
             ff_sem = asyncio.Semaphore(max(3, self.cfg.ffprobe_concurrency))
-            channel_good_counts: dict[str, int] = {}
+            channel_hd_counts: dict[str, int] = {}
+            channel_ok_counts: dict[str, int] = {}
 
             async def _probe_one(st: dict[str, Any]) -> bool:
                 sid = int(st["id"])
                 url = str(st["url"])
                 norm = str(st["norm_name"])
-                # 该频道已找到足够多优质备用线时跳过剩余候选（提速）
-                if channel_good_counts.get(norm, 0) >= self.cfg.live_max_per_channel:
+                # 只有该频道已凑够足够多 1080P/4K 高清流（或无 ffprobe 时凑够可用流）才提前跳过剩余候选
+                if self.cfg.enable_ffprobe:
+                    if channel_hd_counts.get(norm, 0) >= self.cfg.live_max_per_channel:
+                        return False
+                elif channel_ok_counts.get(norm, 0) >= self.cfg.live_max_per_channel:
                     return False
 
                 async with http_sem:
@@ -321,10 +428,10 @@ class HealthProbeEngine:
                         self.store.record_live_probe(sid, ok=False, latency_ms=4000, error=str(exc))
                         return False
 
-                # 若启用 ffprobe 且尚未超过本频道目标数，抽检分辨率和视频轨
+                # 若启用 ffprobe 且本频道尚未凑够 1080P/4K 数量，抽检分辨率和视频轨
                 has_video = True
                 resolution = ""
-                if self.cfg.enable_ffprobe and channel_good_counts.get(norm, 0) < self.cfg.live_max_per_channel:
+                if self.cfg.enable_ffprobe and channel_hd_counts.get(norm, 0) < self.cfg.live_max_per_channel:
                     async with ff_sem:
                         v_ok, res_str = await ffprobe_stream_info(final_url, timeout_sec=5.5)
                         has_video = v_ok
@@ -347,7 +454,9 @@ class HealthProbeEngine:
                     has_video=has_video,
                     error="",
                 )
-                channel_good_counts[norm] = channel_good_counts.get(norm, 0) + 1
+                channel_ok_counts[norm] = channel_ok_counts.get(norm, 0) + 1
+                if _is_fhd_or_4k(resolution):
+                    channel_hd_counts[norm] = channel_hd_counts.get(norm, 0) + 1
                 return True
 
             results = await asyncio.gather(*(_probe_one(st) for st in targets)) if targets else []

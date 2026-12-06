@@ -64,15 +64,15 @@ class HomeCortexApp : Application() {
         // Fast-fail client for CMS/VOD discovery & search so dead sites never stall UI or voice
         vodHttpClient = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(16, 3, TimeUnit.MINUTES))
-            .connectTimeout(3500, TimeUnit.MILLISECONDS)
-            .readTimeout(4500, TimeUnit.MILLISECONDS)
-            .callTimeout(5500, TimeUnit.MILLISECONDS)
+            .connectTimeout(4000, TimeUnit.MILLISECONDS)
+            .readTimeout(6500, TimeUnit.MILLISECONDS)
+            .callTimeout(8000, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
 
         liveManager = LiveSourceManager(this, configStore, httpClient)
-        vodManager = VodSourceManager(configStore, vodHttpClient)
+        vodManager = VodSourceManager(this, configStore, vodHttpClient)
     }
 
     fun addStateListener(listener: () -> Unit) {

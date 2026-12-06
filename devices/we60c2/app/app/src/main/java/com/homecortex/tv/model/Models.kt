@@ -153,9 +153,79 @@ data class VodItem(
         if (playGroups.isEmpty()) return emptyList()
         // Prefer m3u8 / direct playable lines first
         val preferred = playGroups.entries.firstOrNull { (_, eps) ->
-            eps.any { it.url.contains(".m3u8", true) || it.url.contains(".mp4", true) || it.url.contains(".mkv", true) }
+            eps.any {
+                it.url.contains(".m3u8", true) ||
+                    it.url.contains("m3u8", true) ||
+                    it.url.contains(".mp4", true) ||
+                    it.url.contains(".mkv", true)
+            }
         }
         return (preferred ?: playGroups.entries.first()).value
+    }
+
+    fun toFullJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("source_name", sourceName)
+        put("source_type", sourceType)
+        put("source_url", sourceUrl)
+        put("title", title)
+        put("cover", cover)
+        put("remarks", remarks)
+        put("category", category)
+        put("area", area)
+        put("year", year)
+        put("actors", actors)
+        put("director", director)
+        put("description", description)
+        val pgObj = JSONObject()
+        playGroups.forEach { (line, eps) ->
+            val arr = JSONArray()
+            eps.forEach { ep ->
+                arr.put(JSONObject().apply {
+                    put("n", ep.name)
+                    put("u", ep.url)
+                })
+            }
+            pgObj.put(line, arr)
+        }
+        put("play_groups", pgObj)
+    }
+
+    companion object {
+        fun fromFullJson(o: JSONObject): VodItem {
+            val pgMap = linkedMapOf<String, List<Episode>>()
+            val pgObj = o.optJSONObject("play_groups")
+            if (pgObj != null) {
+                val keys = pgObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val arr = pgObj.optJSONArray(k) ?: continue
+                    val list = mutableListOf<Episode>()
+                    for (i in 0 until arr.length()) {
+                        val eo = arr.optJSONObject(i) ?: continue
+                        val u = eo.optString("u", "").trim()
+                        if (u.isNotEmpty()) list.add(Episode(eo.optString("n", "第${i + 1}集"), u))
+                    }
+                    if (list.isNotEmpty()) pgMap[k] = list
+                }
+            }
+            return VodItem(
+                id = o.optString("id", ""),
+                sourceName = o.optString("source_name", ""),
+                sourceType = o.optString("source_type", "cms_json"),
+                sourceUrl = o.optString("source_url", ""),
+                title = o.optString("title", "未命名"),
+                cover = o.optString("cover", ""),
+                remarks = o.optString("remarks", ""),
+                category = o.optString("category", ""),
+                area = o.optString("area", ""),
+                year = o.optString("year", ""),
+                actors = o.optString("actors", ""),
+                director = o.optString("director", ""),
+                description = o.optString("description", ""),
+                playGroups = pgMap
+            )
+        }
     }
 
     fun toSummaryJson(): JSONObject = JSONObject().apply {
