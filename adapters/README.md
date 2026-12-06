@@ -6,7 +6,7 @@ HomeCortex 的长期目标是打破单一智能家居厂商的生态围墙——
 
 | 适配模块 | 目标设备 | 计划控制协议 / 方式 | 典型语音指令示例 | 状态 |
 |---|---|---|---|---|
-| `tvbox/` | 安卓电视盒子（当贝/芝杜/英伟达 Shield/外贸盒子，支持局域网与异地远端控制） | ADB over TCP / Tailscale / WireGuard / FRP 远端隧道 + 按键/App/搜索投屏控制 | “打开客厅电视盒子放小猪佩奇”“电视盒子快进两分钟”“把电视盒子关机” | 规划中 |
+| `tvbox/` & `devices/we60c2/` | 安卓电视盒子（已实装泰捷 Webox `we60c2`，支持任意 Android 5.0+ TV 盒子） | 自研 `HomeCortex TV` 原生大屏系统 APK（直播/点播/无广告 DLNA 投屏/Web 配置台）+ 复用 `/realtime/v1/{TOKEN}` WSS 长连云端大脑 | “客厅电视看 CCTV-1”“电视上放小猪佩奇”“快进两分钟”“打开手机投屏” | 已上线 |
 | `vacuum/` | 跨品牌扫地机器人（石头/追觅/科沃斯/云鲸等非米家或混合生态） | 厂商开放 API / Home Assistant Bridge / 本地局域网协议 | “让扫地机器人只扫客厅和餐厅”“扫地机回充” | 规划中 |
 | `tv/` | 客厅电视 / 投影仪 / 功放（索尼/LG/海信/TCL 等） | HDMI-CEC / WebOS / Android TV / 红外遥控网关 / DLNA | “打开电视切到 HDMI2”“电视声音调小点” | 规划中 |
 | `homeassistant/` | 全屋已有 Home Assistant 实体 | Home Assistant MCP / REST API | “把书房空调调到 26 度”“离家模式” | 规划中 |

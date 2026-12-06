@@ -29,6 +29,8 @@ from music import (
     stream_music_plan_pcm24,
 )
 from tools import TOOL_SCHEMAS, execute_tool, get_morning_weather_hint
+from tvbox import tvbox_hub
+from tvbox_web import start_tvbox_admin_server
 from voiceprint import (
     WAKEUP_VP_THRESHOLD,
     append_speaker_sample,
@@ -73,12 +75,16 @@ def _build_instructions(ctx: AgentContext, extra_note: str = "") -> str:
             for vp in ctx.voiceprints
         )
         parts.append(f"[已登记 3D-Speaker 声纹家庭成员] {names}")
+    tv_summary = tvbox_hub.prompt_summary()
+    if tv_summary:
+        parts.append(f"[在线电视盒子] {tv_summary}")
     if extra_note:
         parts.append(extra_note)
     parts.append(
         "[核心能力规则]\n"
         "- 当用户让你记住某人的声音、查看记住谁了、或删除某人声纹时，必须调用 enroll_voiceprint 工具（本人说记住我的声音用 use_next_turn=false；转述让下一个人来说用 use_next_turn=true），绝不能只嘴上答应不调工具。\n"
-        "- 当用户说单曲循环、循环播放、列表连播、下一首、下一集、上一首时，必须调用 control_speaker 或 play_music(play_mode=...) 工具，绝不能只嘴上答应。\n"
+        "- 当用户说单曲循环、循环播放、列表连播、下一首、下一集、上一首时，如果是音箱音乐调用 control_speaker/play_music；如果是在控制电视播放则调用 control_tv，绝不能只嘴上答应。\n"
+        "- 当用户想在电视上看直播（如 CCTV-1、湖南卫视、少儿频道）、看电影/电视剧/动画片（如电视上放小猪佩奇、看流浪地球）、或操控电视暂停/快进/换台/调电视音量/打开投屏/关电视时，必须调用 play_tv 或 control_tv 工具；如果说话人是小朋友且想看动画片，category_hint 优先传 kids。\n"
         "- 语音播报自然温暖、有情绪起伏、简洁口语化，严禁输出任何星号/井号/列表/括号动作。"
     )
     return "\n\n".join(parts)
@@ -718,6 +724,16 @@ class DeviceSession:
         def _on_end() -> None:
             self.should_end = True
 
+        async def _on_tvbox_cmd(cmd: str, tv_args: dict[str, Any]) -> str:
+            device_name = str(tv_args.get("device_name") or "").strip()
+            res = await tvbox_hub.dispatch(
+                cmd=cmd,
+                params=tv_args,
+                device_name=device_name,
+                speaker=self.current_speaker_name or "",
+            )
+            return json.dumps(res, ensure_ascii=False)
+
         result = await execute_tool(
             fn_name,
             parsed_args,
@@ -726,6 +742,7 @@ class DeviceSession:
             on_voiceprint_tool=self._handle_voiceprint_tool,
             on_device_cmd=_on_dev_cmd,
             on_end_conversation=_on_end,
+            on_tvbox_cmd=_on_tvbox_cmd,
         )
         log.info("Tool %s result (%d chars): %s", fn_name, len(result), result[:180].replace("\n", " "))
         if self.qwen_ws is not ws:
@@ -1025,6 +1042,7 @@ async def process_request(connection: ServerConnection, request: Any) -> Optiona
             "greetings": len(greeting_cache.clips),
             "member_greetings": list(greeting_cache.member_clips.keys()),
             "tools": len(TOOL_SCHEMAS),
+            "tvboxes": tvbox_hub.list_online(),
         }, ensure_ascii=False).encode("utf-8")
         return Response(200, "OK", Headers([("Content-Type", "application/json")]), body)
     if not _authorize(path, request.headers):
@@ -1033,7 +1051,13 @@ async def process_request(connection: ServerConnection, request: Any) -> Optiona
 
 
 async def handle_client(ws: ServerConnection) -> None:
-    device_id = ws.request.headers.get("Device-Id", DEFAULT_DEVICE_ID) if ws.request else DEFAULT_DEVICE_ID
+    req_headers = ws.request.headers if ws.request else {}
+    device_type = str(req_headers.get("Device-Type", "")).strip().lower()
+    if device_type == "tvbox":
+        await tvbox_hub.handle_ws(ws)
+        return
+
+    device_id = req_headers.get("Device-Id", DEFAULT_DEVICE_ID)
     log.info("Device connected: %s remote=%s", device_id, ws.remote_address)
     session = DeviceSession(ws, device_id)
 
@@ -1056,6 +1080,9 @@ async def handle_client(ws: ServerConnection) -> None:
                 continue
             mtype = data.get("type", "")
             if mtype == "hello":
+                if str(data.get("role") or "").strip().lower() == "tvbox":
+                    await tvbox_hub.handle_ws(ws, initial_hello=data)
+                    return
                 if data.get("device_id"):
                     session.device_id = str(data["device_id"])
                 await session.send_json({
@@ -1107,16 +1134,20 @@ async def main() -> None:
         "Starting HomeCortex Realtime Brain on %s:%d (model=%s voice=%s tools=%d)",
         LISTEN_HOST, LISTEN_PORT, REALTIME_MODEL, VOICE_NAME, len(TOOL_SCHEMAS),
     )
-    async with serve(
-        handle_client,
-        LISTEN_HOST,
-        LISTEN_PORT,
-        process_request=process_request,
-        ping_interval=20,
-        ping_timeout=20,
-        max_size=4 * 1024 * 1024,
-    ):
-        await asyncio.Future()
+    tv_admin_runner = await start_tvbox_admin_server()
+    try:
+        async with serve(
+            handle_client,
+            LISTEN_HOST,
+            LISTEN_PORT,
+            process_request=process_request,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=4 * 1024 * 1024,
+        ):
+            await asyncio.Future()
+    finally:
+        await tv_admin_runner.cleanup()
 
 
 if __name__ == "__main__":

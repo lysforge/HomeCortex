@@ -18,6 +18,8 @@ HomeCortex 站在众多优秀开源社区项目的肩膀之上。我们严格尊
 | [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) | xinnan-tech | MIT | HomeCortex 复用其兼容的 MySQL 表结构、Web 控制台生态（人设、聊天记录、声纹展示）及服务端基础镜像，方便未来同时接入 ESP32-S3 语音终端。 |
 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | Next-gen Kaldi (k2-fsa) | Apache-2.0 | `voiceprint/app.py` 使用其离线 ONNX 说话人嵌入推理引擎实现 ~36ms 级本地声纹识别。 |
 | [3D-Speaker (CAM++)](https://github.com/modelscope/3D-Speaker) | 阿里巴巴达摩院 (ModelScope) | Apache-2.0 | 提供开源高精度中英双语声纹模型 `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`。 |
+| [android-airplay-server](https://github.com/jqssun/android-airplay-server) | jqssun (基于 UxPlay) | **GNU GPL v3.0** | 作为 `we60c2` 独立后台无广告 AirPlay 2 屏幕镜像守护服务（可选独立安装，与 HomeCortex TV 进程解耦），提供 iOS/iPadOS/macOS 控制中心原生屏幕镜像与音频投屏能力。 |
+| [iptv-org/iptv](https://github.com/iptv-org/iptv) | iptv-org 社区 | Unlicense | 公开免费无线电视广播频道（FTA）开放索引，用于筛选与验证合法公开中文直播频道。 |
 
 ## 3. MCP 工具与伴生服务生态
 
@@ -30,7 +32,8 @@ HomeCortex 站在众多优秀开源社区项目的肩膀之上。我们严格尊
 ## 4. 核心基础依赖库
 
 - **Rust 端侧 (`devices/oh2p/`)**：`tokio` (MIT)、`tokio-tungstenite` (MIT)、`rustls` (Apache-2.0/ISC/MIT)、`ring` (ISC/OpenSSL)、`serde` / `serde_json` (MIT/Apache-2.0)、`futures-util` (MIT/Apache-2.0)、`cross-rs` (MIT/Apache-2.0)。
-- **Python 脑端 (`brain/` & `voiceprint/`)**：`websockets` (BSD-3-Clause)、`FastAPI` / `Uvicorn` (MIT/BSD)、`httpx` (BSD)、`PyMySQL` (MIT)、`cnlunar` (MIT)、`NumPy` (BSD)、`FFmpeg` (LGPL/GPL，外部 CLI 调用)。
+- **Android TV 端侧 (`devices/we60c2/app/`)**：`ExoPlayer` (Apache-2.0)、`OkHttp` (Apache-2.0)、`NanoHTTPD` (BSD-3-Clause)、`Glide` (BSD/MIT/Apache-2.0)、`ZXing` (Apache-2.0)。
+- **Python 脑端 (`brain/` & `voiceprint/`)**：`websockets` (BSD-3-Clause)、`aiohttp` (Apache-2.0)、`FastAPI` / `Uvicorn` (MIT/BSD)、`httpx` (BSD)、`PyMySQL` (MIT)、`cnlunar` (MIT)、`NumPy` (BSD)、`FFmpeg` (LGPL/GPL，外部 CLI 调用)。
 
 ## 免责声明
 

@@ -17,8 +17,8 @@ REALTIME_MODEL = os.environ.get("QWEN_REALTIME_MODEL", "qwen3.8-omni-flash-realt
 REALTIME_URL = f"wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={REALTIME_MODEL}"
 
 GENERIC_GREETINGS = [
-    "哎，在呢！",
-    "我在听呢~",
+    "我在呢！",
+    "我在听呢！",
     "怎么啦？",
 ]
 
@@ -26,7 +26,7 @@ GENERIC_GREETINGS = [
 def _member_phrases(speaker_name: str) -> list[str]:
     clean = speaker_name.strip()
     return [
-        f"{clean}，我在呢~",
+        f"{clean}，我在呢！",
         f"{clean}，怎么啦？",
     ]
 
@@ -63,7 +63,7 @@ class GreetingCache:
                     "session": {
                         "modalities": ["text", "audio"],
                         "voice": self.voice,
-                        "instructions": "你是一个温柔亲切的家庭语音助手。用户每次给你的简短应答词，请严格只原样念出那几个字，语气自然热情轻快，不要增加任何多余的字。",
+                        "instructions": "你是一个温柔亲切的家庭语音助手。用户每次给你的简短应答词，请严格只原样念出那几个汉字，语气自然轻快，绝对不要念出标点符号、横杠、波浪号或任何多余字。",
                         "input_audio_format": "pcm16",
                         "output_audio_format": "pcm24",
                         "turn_detection": None,
@@ -82,20 +82,30 @@ class GreetingCache:
                     }))
                     await ws.send(json.dumps({"type": "response.create"}))
                     pcm = bytearray()
+                    transcript = []
                     while True:
                         ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=12))
                         t = ev.get("type")
                         if t == "response.audio.delta" and ev.get("delta"):
                             pcm.extend(base64.b64decode(ev["delta"]))
+                        elif t == "response.audio_transcript.delta" and ev.get("delta"):
+                            transcript.append(ev["delta"])
                         elif t == "response.done":
                             break
                         elif t == "error":
                             log.warning("Greeting synth error for %r: %s", text, ev)
                             break
-                    if len(pcm) > 4000:
+                    spoken = "".join(transcript).strip()
+                    bad_tokens = ("横杠", "破折号", "波浪", "感叹号", "逗号", "好的", "没问题")
+                    if len(pcm) > 4000 and not any(b in spoken for b in bad_tokens):
                         path.write_bytes(bytes(pcm))
                         out.append((path, text, bytes(pcm)))
-                        log.info("Cached greeting (%r): %d bytes (%.2fs)", text, len(pcm), len(pcm) / 48000.0)
+                        log.info(
+                            "Cached greeting (%r -> spoken=%r): %d bytes (%.2fs)",
+                            text, spoken, len(pcm), len(pcm) / 48000.0,
+                        )
+                    else:
+                        log.warning("Rejected greeting synth for %r (spoken=%r, bytes=%d)", text, spoken, len(pcm))
         except Exception as e:
             log.warning("Greeting batch synthesis failed: %s", e)
         return out

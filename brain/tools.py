@@ -169,6 +169,92 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "play_tv",
+        "description": "在客厅电视盒子（HomeCortex TV）上播放电视直播频道（如 CCTV-1、湖南卫视、少儿频道），或搜索并直接播放电影、电视剧、动画片（如小猪佩奇、汪汪队、流浪地球、甄嬛传），或直接推送视频链接播放。注意：用户在电视上看节目、电影、电视剧、动画片或换台时用本工具；仅在音箱上听歌或听音频故事时用 play_music。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content_type": {
+                    "type": "string",
+                    "enum": ["live", "vod", "url"],
+                    "description": "live=电视直播频道，vod=电影/电视剧/动画片点播搜索起播，url=直接播放指定视频链接",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "频道名称（如「CCTV-1」「央视一套」「湖南卫视」「少儿频道」）、影片/动画名称（如「小猪佩奇」「流浪地球」），或视频 URL",
+                },
+                "episode": {
+                    "type": "integer",
+                    "description": "可选，电视剧或动画片要播放的第几集（从 1 开始，不指定则自动续播或播第 1 集）",
+                },
+                "category_hint": {
+                    "type": "string",
+                    "enum": ["movie", "tv", "anime", "kids", "any"],
+                    "description": "可选分类偏好：kids=少儿动画，anime=动漫，movie=电影，tv=电视剧，any=不限",
+                },
+                "device_name": {
+                    "type": "string",
+                    "description": "可选，目标电视盒子名称（如「客厅电视」），留空默认当前在线盒子",
+                },
+            },
+            "required": ["content_type", "query"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "control_tv",
+        "description": "遥控客厅电视盒子（HomeCortex TV）：暂停、继续播放、停止、快进、快退、下一集、上一集、换下一个/上一个频道、调大/调小/设置电视音量、静音、返回主页、返回上一页、打开手机投屏、打开指定大屏应用（如央视频、腾讯视频/极光、乐播投屏、TVBox）、息屏待机、亮屏唤醒或查询电视当前播放状态。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "pause",
+                        "resume",
+                        "stop",
+                        "seek_forward",
+                        "seek_backward",
+                        "next_episode",
+                        "prev_episode",
+                        "next_channel",
+                        "prev_channel",
+                        "volume_up",
+                        "volume_down",
+                        "set_volume",
+                        "mute",
+                        "home",
+                        "back",
+                        "open_cast",
+                        "open_app",
+                        "screen_off",
+                        "screen_on",
+                        "status",
+                    ],
+                    "description": "要执行的电视遥控动作",
+                },
+                "seconds": {
+                    "type": "integer",
+                    "description": "仅 seek_forward / seek_backward 使用：快进或快退的秒数（如两分钟填 120，默认 30）",
+                },
+                "volume": {
+                    "type": "integer",
+                    "description": "仅 set_volume 使用：目标电视音量（0 到 100）",
+                },
+                "app_name": {
+                    "type": "string",
+                    "description": "仅 open_app 使用：应用名，如「腾讯视频」「云视听极光」「央视频」「乐播投屏」「TVBox」「亲宝」「设置」",
+                },
+                "device_name": {
+                    "type": "string",
+                    "description": "可选，目标电视盒子名称，留空默认当前在线盒子",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "type": "function",
         "name": "end_conversation",
         "description": "当用户明确说再见、拜拜、退下、没事了、晚安、关机等想结束对话时调用。",
         "parameters": {"type": "object", "properties": {}},
@@ -300,6 +386,7 @@ async def execute_tool(
     on_voiceprint_tool: Callable[[str, str, str, bool], Awaitable[str]],
     on_device_cmd: Callable[[dict[str, Any]], Awaitable[None]],
     on_end_conversation: Callable[[], None],
+    on_tvbox_cmd: Optional[Callable[[str, dict[str, Any]], Awaitable[str]]] = None,
 ) -> str:
     log.info("Executing tool %s args=%s", name, json.dumps(args, ensure_ascii=False))
 
@@ -435,6 +522,18 @@ async def execute_tool(
                 return "请提供要查询的地点或路线。"
             res = await _call_mcp("amap-maps", "maps_text_search", {"keywords": kw, "city": city})
             return res[:2000]
+
+    if name == "play_tv":
+        if on_tvbox_cmd is None:
+            return "电视盒子控制服务暂未启用。"
+        ctype = str(args.get("content_type") or "vod").strip().lower()
+        cmd = "play_live" if ctype == "live" else ("play_url" if ctype == "url" else "play_vod")
+        return await on_tvbox_cmd(cmd, args)
+
+    if name == "control_tv":
+        if on_tvbox_cmd is None:
+            return "电视盒子控制服务暂未启用。"
+        return await on_tvbox_cmd("control", args)
 
     if name == "end_conversation":
         on_end_conversation()

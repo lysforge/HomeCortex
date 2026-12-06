@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_deep">#090E1A</color>
+    <color name="bg_surface">#131C31</color>
+    <color name="bg_card">#1A2540</color>
+    <color name="bg_card_focus">#233459</color>
+    <color name="accent_cyan">#38BDF8</color>
+    <color name="accent_teal">#2DD4BF</color>
+    <color name="accent_amber">#FBBF24</color>
+    <color name="accent_rose">#FB7185</color>
+    <color name="accent_purple">#A78BFA</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="status_online">#22C55E</color>
+    <color name="status_offline">#64748B</color>
+</resources>

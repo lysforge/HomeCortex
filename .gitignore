@@ -13,6 +13,8 @@
 # Runtime data, audio & personal memory
 data/
 **/data/
+!devices/we60c2/app/app/src/main/java/com/homecortex/tv/data/
+!devices/we60c2/app/app/src/main/java/com/homecortex/tv/data/**
 *.db
 *.sqlite
 *.pcm
@@ -36,3 +38,10 @@ Cargo.lock
 .DS_Store
 .idea/
 .vscode/
+.gradle/
+**/.gradle/
+**/local.properties
+devices/we60c2/app/build/
+devices/we60c2/app/app/build/
+devices/we60c2/backup/
+*.apk
