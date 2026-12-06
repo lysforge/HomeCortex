@@ -79,31 +79,39 @@ flowchart LR
 
 ```text
 HomeCortex/
-├── brain/                       # 云端实时语音大脑 (Python asyncio)
-│   ├── server.py                # 设备 WSS 网关 + Qwen3.8-Omni 实时编排 + 主动问候
+├── brain/                       # 云端实时语音大脑 + 统一后台 API (Python asyncio, SQLite WAL)
+│   ├── server.py                # 设备 WSS 网关 (8006) + Qwen3.8-Omni 实时编排 + 主动问候
+│   ├── console_api.py           # HomeCortex 统一管理后台 API 与静态前端服务 (8007)
+│   ├── db.py                    # 本地 SQLite (WAL) 核心存储与独立管理员认证（零 MySQL 依赖）
+│   ├── migrate_from_xiaozhi_mysql.py # 可选：从旧 xiaozhi-esp32-server MySQL 无损迁入 SQLite
+│   ├── runtime_state.py         # 在线音箱实时心跳注册表
 │   ├── memory.py                # 每人独立结构化记忆档案 + 冷却与睡前策略
 │   ├── greetings.py             # 通用与个人专属 Tina 极速短应答缓存
 │   ├── voiceprint.py            # 3D-Speaker 识别、多样本强化、录入与删除客户端
 │   ├── music.py                 # 本地系列自然排序匹配 + go-music-dl + 单曲循环/连播流
-│   ├── tools.py                 # 9 个高语义复合工具 + MCP 客户端 + 早安天气提醒
-│   ├── db.py                    # MySQL 兼容层（无缝同步 xiaozhi-esp32-server 控制台）
+│   ├── tools.py                 # 11 个高语义复合工具（含电视点播/直播/遥控）+ MCP 客户端
+│   ├── tvbox.py                 # 客厅电视盒子 WSS 双向远控中心
 │   └── requirements.txt
+├── console/                     # HomeCortex 统一全屋管理后台（无构建依赖暗色暖金 SPA）
+│   ├── index.html
+│   └── assets/                  # style.css / app.js
+├── tv-source-hub/               # 云端电视源池与自愈网关（8008 独立进程故障隔离）
+│   ├── tv_hub/                  # crawler / probe / vod(MacCMS聚合) / live(IPv4优选) / m3u8(去广告) / server
+│   ├── data/default_seeds.json  # 可配置上游种子源模板
+│   └── tests/test_core.py       # 单元与端到端测试
 ├── voiceprint/
 │   └── app.py                   # 多样本 3D-Speaker CAM++ ONNX 声纹微服务 (FastAPI)
 ├── devices/
-│   └── oh2p/                    # 小米智能音箱 Pro (OH2P 1.62.2) 硬件级接管终端
-│       ├── Cargo.toml
-│       ├── src/                 # main.rs / speech.rs (LGPL-3.0) / audio.rs
-│       ├── scripts/             # build-armv7.sh / install-oh2p.sh / start-agent.sh / init.sh
-│       ├── FLASHING.md          # OH2P 1.62.2 刷机开 SSH、OTA 屏蔽与部署指南
-│       └── LICENSE-LGPL-3.0
+│   ├── oh2p/                    # 小米智能音箱 Pro (OH2P 1.62.2) 硬件级接管终端
+│   └── we60c2/                  # 泰捷 Webox we60c2 电视盒子纯净系统 APK 与无损接管脚本
 ├── adapters/
-│   └── README.md                # 跨生态设备控制层设计（电视盒子远控、扫地机、电视、HA）
+│   └── README.md                # 跨生态设备控制层设计
 ├── deploy/
-│   ├── docker-compose.yml       # Docker Compose 编排模板
+│   ├── docker-compose.yml       # Docker Compose 编排模板（去 MySQL/小智依赖）
+│   ├── tv-source-hub.service.example # tv-source-hub systemd 服务模板
 │   ├── .env.example             # 环境变量模板（严禁提交真实 .env）
 │   ├── mcp_servers.example.json # MCP 服务配置模板
-│   └── nginx.conf.example       # Nginx TLS WSS 反向代理模板
+│   └── nginx.conf.example       # Nginx TLS WSS + 统一控制台 + TV Source Hub 反代模板
 ├── THIRD_PARTY.md               # 第三方开源代码标注、许可证与致谢
 └── LICENSE                      # MIT License
 ```
@@ -151,7 +159,8 @@ cd devices/oh2p
 - [x] `qwen3.8-omni-flash-realtime` 端到端语音 + 原生工具合一架构
 - [x] `STREAM_WAKEUP` 唤醒词 3D-Speaker 多样本识人 + 分级主动打招呼 + 个人记忆档案
 - [x] 本地曲库系列顺序连播 + 单曲循环 + `go-music-dl` 自动搜歌
-- [ ] **电视盒子跨生态远端控制适配器**（局域网 ADB + 异地安全隧道控制 App/搜片/播放/开关机）
+- [x] **HomeCortex TV (`we60c2`) + 云端自动源池 (`tv-source-hub`)**（自动爬取、三级点播探活、IPv4 直播 `ffprobe` 画质优选、智能搜片重排、零流量 M3U8 去广告改写）
+- [x] **彻底去小智化 & HomeCortex 统一全屋管理后台 (`console/`)**（本地 SQLite WAL + 独立认证，一屏统管语音大脑、家庭记忆、声纹、曲库、客厅电视与云端源池）
 - [ ] **非小米生态扫地机器人 & 电视适配器**（多品牌扫地机分区清扫、红外/HDMI-CEC 电视控制）
 - [ ] **Home Assistant MCP 深度联动**与基于声纹的儿童/家长权限分级
 - [ ] **ESP32-S3 桌面机器人终端接入**（共用同一套 HomeCortex 大脑与记忆）

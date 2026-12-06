@@ -1,0 +1,71 @@
+{
+  "seeds": [
+    {
+      "kind": "tvbox_json",
+      "name": "TVBox单仓聚合(Lightconer)",
+      "url": "https://cdn.jsdelivr.net/gh/Lightconer/tvbox-ysc-config@main/output/%E5%8D%95%E4%BB%93%E8%81%9A%E5%90%88.json",
+      "enabled": true
+    },
+    {
+      "kind": "live_m3u",
+      "name": "APTV国内精选(镜像)",
+      "url": "https://down.nigx.cn/raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u",
+      "enabled": true
+    },
+    {
+      "kind": "live_m3u",
+      "name": "Guovin国内IPTV精选(jsDelivr)",
+      "url": "https://cdn.jsdelivr.net/gh/Guovin/iptv-api@gd/output/ipv4/result.m3u",
+      "enabled": true
+    },
+    {
+      "kind": "live_m3u",
+      "name": "YanG-1989 Gather国内台(jsDelivr)",
+      "url": "https://cdn.jsdelivr.net/gh/YanG-1989/m3u@main/Gather.m3u",
+      "enabled": true
+    },
+    {
+      "kind": "live_m3u",
+      "name": "Migu视频直播源",
+      "url": "https://develop202.github.io/migu_video/interface.txt",
+      "enabled": true
+    },
+    {
+      "kind": "live_m3u",
+      "name": "SZYYDS直播源X",
+      "url": "https://szyyds.cn/tv/live/x.txt",
+      "enabled": true
+    },
+    {
+      "kind": "live_m3u",
+      "name": "SZYYDS直播源IPTV",
+      "url": "https://z.szyyds.cn/iptv",
+      "enabled": true
+    },
+    {
+      "kind": "live_m3u",
+      "name": "XHZTV直播源",
+      "url": "http://xhztv.top/xhz/live.txt",
+      "enabled": true
+    }
+  ],
+  "initial_vod_sources": [
+    {"name": "非凡资源", "source_type": "cms_json", "base_url": "http://ffzy1.tv/api.php/provide/vod/", "priority": 70},
+    {"name": "量子资源", "source_type": "cms_json", "base_url": "https://cj.lziapi.com/api.php/provide/vod/", "priority": 70},
+    {"name": "索尼资源", "source_type": "cms_json", "base_url": "https://suoniapi.com/api.php/provide/vod/", "priority": 68},
+    {"name": "暴风资源", "source_type": "cms_json", "base_url": "https://bfzyapi.com/api.php/provide/vod/", "priority": 65},
+    {"name": "电影天堂", "source_type": "cms_json", "base_url": "http://caiji.dyttzyapi.com/api.php/provide/vod", "priority": 65},
+    {"name": "极速资源", "source_type": "cms_json", "base_url": "https://jszyapi.com/api.php/provide/vod/", "priority": 62},
+    {"name": "红牛资源", "source_type": "cms_json", "base_url": "https://www.hongniuzy2.com/api.php/provide/vod/", "priority": 60},
+    {"name": "光速资源", "source_type": "cms_json", "base_url": "https://api.guangsuapi.com/api.php/provide/vod/", "priority": 60},
+    {"name": "火狐资源", "source_type": "cms_json", "base_url": "https://hhzyapi.com/api.php/provide/vod/", "priority": 58},
+    {"name": "爱坤资源", "source_type": "cms_json", "base_url": "https://ikunzyapi.com/api.php/provide/vod", "priority": 58},
+    {"name": "百度采集", "source_type": "cms_json", "base_url": "https://api.apibdzy.com/api.php/provide/vod/", "priority": 55},
+    {"name": "飞速采集", "source_type": "cms_json", "base_url": "https://www.feisuzyapi.com/api.php/provide/vod/", "priority": 55},
+    {"name": "四九资源", "source_type": "cms_json", "base_url": "https://49zy1.com/api.php/provide/vod/", "priority": 55},
+    {"name": "奇虎采集", "source_type": "cms_json", "base_url": "https://caiji.qhzyapi.com/api.php/provide/vod/", "priority": 52},
+    {"name": "淘片采集", "source_type": "cms_json", "base_url": "https://taopianapi.com/cjapi/mc/vod/json.html", "priority": 52},
+    {"name": "天涯影视", "source_type": "cms_json", "base_url": "http://tyyszy.com/api.php/provide/vod", "priority": 50},
+    {"name": "新浪资源", "source_type": "cms_json", "base_url": "http://api.xinlangapi.com/xinlangapi.php/provide/vod/", "priority": 50}
+  ]
+}

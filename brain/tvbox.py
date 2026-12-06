@@ -7,7 +7,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-import httpx2
+try:
+    import httpx2
+except ImportError:
+    import httpx as httpx2
 import websockets
 from websockets.asyncio.server import ServerConnection
 

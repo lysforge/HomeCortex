@@ -34,27 +34,30 @@ services:
       - DEFAULT_CITY=${DEFAULT_CITY:-北京市}
       - DEFAULT_DEVICE_ID=${DEFAULT_DEVICE_ID:-02:00:00:00:00:01}
       - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - QWEN_REALTIME_MODEL=${QWEN_REALTIME_MODEL:-qwen3.8-omni-flash-realtime}
       - QWEN_REALTIME_VOICE=${QWEN_REALTIME_VOICE:-Tina}
       - REALTIME_TOKEN=${REALTIME_TOKEN}
+      - HOMECORTEX_DB_PATH=/data/homecortex.db
+      - HOMECORTEX_ADMIN_CRED_PATH=/data/admin_credentials.txt
+      - HOMECORTEX_CONSOLE_DIR=/console
+      - HC_ADMIN_USER=${HC_ADMIN_USER:-admin}
+      - HC_ADMIN_PASS=${HC_ADMIN_PASS:-}
+      - TV_HUB_BASE=${TV_HUB_BASE:-http://host.docker.internal:8008}
+      - TV_HUB_SECRETS_FILE=/tv-hub-data/secrets.json
       - VOICEPRINT_URL=http://homecortex-voiceprint:8005/voiceprint/identify
       - VOICEPRINT_API_KEY=${VOICEPRINT_API_KEY}
       - VOICEPRINT_THRESHOLD=${VOICEPRINT_THRESHOLD:-0.42}
       - WAKEUP_VP_THRESHOLD=${WAKEUP_VP_THRESHOLD:-0.40}
       - PROACTIVE_COOLDOWN_SECS=${PROACTIVE_COOLDOWN_SECS:-10800}
       - BEDTIME_HOUR=${BEDTIME_HOUR:-21}
-      - MYSQL_HOST=${MYSQL_HOST:-xiaozhi-esp32-server-db}
-      - MYSQL_PORT=${MYSQL_PORT:-3306}
-      - MYSQL_USER=${MYSQL_USER:-root}
-      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
-      - MYSQL_DATABASE=${MYSQL_DATABASE:-xiaozhi_esp32_server}
-      - DEFAULT_AGENT_ID=${DEFAULT_AGENT_ID:-}
-      - DEFAULT_CREATOR_ID=${DEFAULT_CREATOR_ID:-1}
       - MUSIC_DIR=/music
       - MUSIC_DL_BASE=${MUSIC_DL_BASE:-}
       - MCP_SETTINGS_PATH=/config/mcp_servers.json
     volumes:
       - ../brain:/app:ro
+      - ../console:/console:ro
       - ./data/brain:/data
+      - ./data/tv-hub:/tv-hub-data:ro
       - ./music:/music
       - ./mcp_servers.json:/config/mcp_servers.json:ro

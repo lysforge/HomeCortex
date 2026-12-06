@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>HomeCortex · 全屋智能中枢</title>
+<link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+<div class="ambient-bg" aria-hidden="true"></div>
+
+<!-- ==================== 登录页 ==================== -->
+<section id="loginView" class="login-shell" style="display:none">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="logo-mark" aria-hidden="true">
+        <svg viewBox="0 0 36 36" fill="none">
+          <rect x="2" y="2" width="32" height="32" rx="10" stroke="currentColor" stroke-width="1.6" opacity="0.35"/>
+          <circle cx="18" cy="18" r="5.5" fill="currentColor"/>
+          <path d="M18 7v3M18 26v3M7 18h3M26 18h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div>
+        <h1>HomeCortex</h1>
+        <p>全屋实时语音大脑 · 客厅影音自愈中枢</p>
+      </div>
+    </div>
+    <form id="loginForm" class="login-form">
+      <div class="field">
+        <label for="loginUser">管理员账号</label>
+        <input id="loginUser" type="text" autocomplete="username" value="admin" placeholder="admin" required />
+      </div>
+      <div class="field">
+        <label for="loginPass">密码</label>
+        <input id="loginPass" type="password" autocomplete="current-password" placeholder="请输入登录密码" required />
+      </div>
+      <div id="loginErr" class="form-err"></div>
+      <button type="submit" class="btn primary full" id="loginBtn">进入中枢控制台</button>
+    </form>
+  </div>
+</section>
+
+<!-- ==================== 主控制台 ==================== -->
+<div id="appShell" class="app-shell" style="display:none">
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-top">
+      <div class="brand-row">
+        <div class="logo-mark sm">
+          <svg viewBox="0 0 36 36" fill="none">
+            <rect x="2" y="2" width="32" height="32" rx="10" stroke="currentColor" stroke-width="1.6" opacity="0.4"/>
+            <circle cx="18" cy="18" r="5.5" fill="currentColor"/>
+            <path d="M18 7v3M18 26v3M7 18h3M26 18h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">HomeCortex</div>
+          <div class="brand-sub"><span class="dot ok"></span><span id="sbHealthText">中枢在线</span></div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="sb-nav" id="navMenu">
+      <button class="nav-item active" data-page="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
+        <span>全屋总览</span>
+      </button>
+      <button class="nav-item" data-page="sourcehub">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/><circle cx="12" cy="12" r="4"/></svg>
+        <span>云端片源池</span>
+        <span class="nav-badge" id="navHubBadge">-</span>
+      </button>
+      <button class="nav-item" data-page="tv">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="14" rx="2.5"/><path d="M8 21h8M12 18v3"/></svg>
+        <span>客厅电视遥控</span>
+      </button>
+      <button class="nav-item" data-page="brain">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3a6 6 0 0 0-6 6c0 2.1 1 3.7 2 5l1 3h6l1-3c1-1.3 2-2.9 2-5a6 6 0 0 0-6-6Z"/><path d="M9.5 21h5"/></svg>
+        <span>大脑与家庭记忆</span>
+      </button>
+      <button class="nav-item" data-page="voice">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4M8 22h8"/></svg>
+        <span>声纹与对话记录</span>
+      </button>
+      <button class="nav-item" data-page="music">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        <span>曲库与安全</span>
+      </button>
+    </nav>
+
+    <div class="sb-foot">
+      <div class="user-chip">
+        <div class="avatar" id="userAvatar">A</div>
+        <div class="user-meta">
+          <div id="userNameLabel">admin</div>
+          <div class="muted xs">本地独立鉴权</div>
+        </div>
+        <button class="icon-btn" title="退出登录" id="logoutBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="tb-left">
+        <button class="icon-btn mobile-only" id="menuToggleBtn" aria-label="菜单">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div>
+          <h2 id="pageTitle">全屋总览</h2>
+          <p class="muted xs" id="pageSubtitle">实时设备心跳、云端片源健康与语音大脑状态</p>
+        </div>
+      </div>
+      <div class="tb-right">
+        <button class="btn ghost sm" id="globalRefreshBtn">刷新数据</button>
+      </div>
+    </header>
+
+    <!-- 1. 全屋总览 -->
+    <section class="page active" id="page-overview">
+      <div class="kpi-grid" id="overviewKpis"></div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-hd">
+            <h3>📺 客厅电视实时状态</h3>
+            <span class="pill" id="ovTvBadge">检测中</span>
+          </div>
+          <div id="ovTvBody" class="card-body"></div>
+          <div class="quick-bar">
+            <button class="btn ghost sm" onclick="tvCtrl('pause')">暂停</button>
+            <button class="btn ghost sm" onclick="tvCtrl('resume')">继续</button>
+            <button class="btn ghost sm" onclick="tvCtrl('volume_down')">音量 -</button>
+            <button class="btn ghost sm" onclick="tvCtrl('volume_up')">音量 +</button>
+            <button class="btn ghost sm" onclick="tvCtrl('home')">回桌面</button>
+            <button class="btn primary sm" onclick="navigate('tv')">进入完整遥控</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>🔊 语音终端与大脑</h3>
+            <span class="pill ok" id="ovBrainModel">-</span>
+          </div>
+          <div id="ovSpeakerList" class="stack-list"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <h3>⚡ 云端片源池快捷操作</h3>
+          <div class="btn-row">
+            <button class="btn ghost sm" onclick="triggerHubAction('crawl')">立即爬取并测活</button>
+            <button class="btn primary sm" onclick="syncBoxToHub()">一键切换客厅盒子到云端稳定源</button>
+          </div>
+        </div>
+        <div id="ovHubSummary" class="hub-url-box"></div>
+      </div>
+    </section>
+
+    <!-- 2. 云端片源池 -->
+    <section class="page" id="page-sourcehub">
+      <div class="card hero-strip">
+        <div>
+          <h3>自动爬取 · 三级测活 · 熔断自愈 · M3U8 去广告</h3>
+          <p class="muted sm">后台定时巡检上游点播采集站与国内 IPv4 直播源；盒子端只需固定指向下方 2 个云端地址，坏源自动替换。</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn ghost sm" onclick="triggerHubAction('probe-vod')">仅测点播</button>
+          <button class="btn ghost sm" onclick="triggerHubAction('probe-live')">仅测直播</button>
+          <button class="btn ghost sm" onclick="triggerHubAction('crawl')">全量爬取+测活</button>
+          <button class="btn primary sm" onclick="syncBoxToHub()">同步客厅盒子</button>
+        </div>
+      </div>
+
+      <div class="sub-tabs" id="hubSubTabs">
+        <button class="sub-tab active" data-sub="vod">点播源池</button>
+        <button class="sub-tab" data-sub="live">健康直播频道</button>
+        <button class="sub-tab" data-sub="seeds">上游种子仓库</button>
+        <button class="sub-tab" data-sub="runs">巡检历史</button>
+      </div>
+
+      <!-- 2.1 点播源池 -->
+      <div class="sub-panel active" id="hub-sub-vod">
+        <div class="card">
+          <div class="card-hd">
+            <h3>点播源池（自动按延迟与抽检可播率打分）</h3>
+            <div class="inline-form">
+              <input id="newVodName" placeholder="源名称" style="width:130px" />
+              <input id="newVodUrl" placeholder="https://.../api.php/provide/vod/" style="width:280px" />
+              <button class="btn primary sm" onclick="addHubVodSource()">+ 添加</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>状态</th>
+                  <th>源名称</th>
+                  <th>延迟</th>
+                  <th>得分</th>
+                  <th>抽检样片</th>
+                  <th>地址</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="hubVodTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2.2 健康直播频道 -->
+      <div class="sub-panel" id="hub-sub-live">
+        <div class="card">
+          <div class="card-hd">
+            <h3>已测活健康直播频道（点击直接推送客厅电视播放）</h3>
+            <div class="inline-form">
+              <select id="hubLiveGroupFilter" onchange="renderHubLiveChannels()"></select>
+              <input id="hubLiveSearch" placeholder="筛选频道名..." oninput="renderHubLiveChannels()" style="width:170px" />
+            </div>
+          </div>
+          <div id="hubLiveGrid" class="channel-grid"></div>
+        </div>
+      </div>
+
+      <!-- 2.3 上游种子仓库 -->
+      <div class="sub-panel" id="hub-sub-seeds">
+        <div class="card">
+          <div class="card-hd">
+            <h3>上游自动发现种子源</h3>
+          </div>
+          <div class="inline-form mb-14">
+            <select id="newSeedKind" style="width:160px">
+              <option value="tvbox_json">TVBox 单仓/多仓 JSON</option>
+              <option value="live_m3u">IPTV 直播 M3U / TXT</option>
+              <option value="vod_cms">直连 CMS 点播站</option>
+            </select>
+            <input id="newSeedName" placeholder="备注名称" style="width:180px" />
+            <input id="newSeedUrl" placeholder="https://..." style="flex:1;min-width:240px" />
+            <button class="btn primary sm" onclick="addHubSeed()">+ 添加种子</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>类型</th>
+                  <th>名称</th>
+                  <th>上次爬取</th>
+                  <th>发现数</th>
+                  <th>地址</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="hubSeedTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2.4 巡检历史 -->
+      <div class="sub-panel" id="hub-sub-runs">
+        <div class="card">
+          <div class="card-hd"><h3>最近后台巡检记录</h3></div>
+          <div id="hubRunsList" class="stack-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 客厅电视遥控与点播 -->
+    <section class="page" id="page-tv">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-hd">
+            <h3>🎬 跨源搜片 / 直推客厅电视</h3>
+            <select id="tvDeviceSelect" style="width:auto"></select>
+          </div>
+          <div class="inline-form mb-12">
+            <input id="tvSearchInput" placeholder="输入片名、动画名（如 三国演义、小猪佩奇）..." style="flex:1" onkeydown="if(event.key==='Enter')searchTvVod()" />
+            <button class="btn primary sm" onclick="searchTvVod()">搜索</button>
+            <button class="btn ghost sm" onclick="quickPlayTv('play_vod')">直接起播</button>
+          </div>
+          <div class="inline-form mb-12">
+            <input id="tvDirectUrlInput" placeholder="直推任意频道名或 .m3u8 / .mp4 视频链接..." style="flex:1" />
+            <button class="btn ghost sm" onclick="quickPushUrl()">推流播放</button>
+          </div>
+          <div id="tvVodResults" class="vod-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>🎮 遥控器与设备设置</h3>
+            <button class="btn ghost sm" onclick="tvRpc('refresh_live',{}).then(r=>toast(r.message||'已刷新'))">刷新盒子直播</button>
+          </div>
+          <div class="remote-pad">
+            <div class="remote-row">
+              <button class="r-btn" onclick="tvCtrl('screen_on')">☀ 唤醒</button>
+              <button class="r-btn" onclick="tvCtrl('home')">⌂ 主页</button>
+              <button class="r-btn danger" onclick="tvCtrl('screen_off')">⏻ 待机</button>
+            </div>
+            <div class="remote-row">
+              <button class="r-btn" onclick="tvCtrl('prev_channel')">◀ 上一台</button>
+              <button class="r-btn primary" onclick="tvCtrl('pause')">⏯ 暂停</button>
+              <button class="r-btn" onclick="tvCtrl('next_channel')">下一台 ▶</button>
+            </div>
+            <div class="remote-row">
+              <button class="r-btn" onclick="tvCtrl('seek_backward',{seconds:30})">⏪ -30s</button>
+              <button class="r-btn primary" onclick="tvCtrl('resume')">▶ 继续</button>
+              <button class="r-btn" onclick="tvCtrl('seek_forward',{seconds:30})">+30s ⏩</button>
+            </div>
+            <div class="remote-row">
+              <button class="r-btn" onclick="tvCtrl('prev_episode')">⏮ 上一集</button>
+              <button class="r-btn" onclick="tvCtrl('back')">↩ 返回</button>
+              <button class="r-btn" onclick="tvCtrl('next_episode')">下一集 ⏭</button>
+            </div>
+            <div class="remote-row">
+              <button class="r-btn" onclick="tvCtrl('volume_down')">🔉 音量-</button>
+              <button class="r-btn" onclick="tvCtrl('mute')">🔇 静音</button>
+              <button class="r-btn" onclick="tvCtrl('volume_up')">🔊 音量+</button>
+            </div>
+            <div class="remote-row">
+              <button class="r-btn" onclick="tvCtrl('open_cast')">📲 打开投屏</button>
+              <button class="r-btn" onclick="tvCtrl('stop')">⏹ 停止播放</button>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+          <h4 class="section-mini">私有片库 / 盒子高级配置（可选）</h4>
+          <p class="muted xs mb-10">如家中另有 Alist / Emby / NAS 可直接追加，同步云端源时会自动保留你的私有片库。</p>
+          <div class="inline-form mb-10">
+            <select id="privSrcType" style="width:130px">
+              <option value="alist">Alist / OpenList</option>
+              <option value="emby">Emby</option>
+              <option value="jellyfin">Jellyfin</option>
+              <option value="webdav">WebDAV</option>
+            </select>
+            <input id="privSrcName" placeholder="名称" style="width:110px" />
+            <input id="privSrcUrl" placeholder="http://192.168.x.x:5244" style="flex:1" />
+          </div>
+          <div class="inline-form">
+            <input id="privSrcToken" placeholder="Token/Key (可选)" style="flex:1" />
+            <button class="btn ghost sm" onclick="addPrivateBoxVod()">添加并保存到盒子</button>
+          </div>
+          <div id="tvBoxCurrentSources" class="mini-tags mt-10"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 大脑与家庭记忆 -->
+    <section class="page" id="page-brain">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-hd">
+            <h3>🧠 语音大脑与模型配置</h3>
+            <button class="btn primary sm" onclick="saveBrainConfig()">保存大脑配置</button>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label>助手名称</label>
+              <input id="brAgentName" />
+            </div>
+            <div class="field">
+              <label>实时音色</label>
+              <input id="brVoiceName" placeholder="Tina" />
+            </div>
+          </div>
+          <div class="field">
+            <label>System Prompt（性格与家庭规则）</label>
+            <textarea id="brSystemPrompt" rows="7"></textarea>
+          </div>
+          <div class="field">
+            <label>长期记忆总摘要</label>
+            <textarea id="brSummaryMemory" rows="4"></textarea>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label>DashScope Key <span class="muted xs" id="brDashMask"></span></label>
+              <input id="brDashKey" type="password" placeholder="留空则保持当前密钥不变" />
+            </div>
+            <div class="field">
+              <label>DeepSeek Key <span class="muted xs" id="brDsMask"></span></label>
+              <input id="brDsKey" type="password" placeholder="留空则保持当前密钥不变" />
+            </div>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label>DeepSeek Base URL</label>
+              <input id="brDsUrl" />
+            </div>
+            <div class="field">
+              <label>DeepSeek 模型</label>
+              <input id="brDsModel" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>💛 家庭共享记忆与成员档案</h3>
+            <div class="btn-row">
+              <button class="btn ghost sm" onclick="addMemoryMember()">+ 新增成员</button>
+              <button class="btn primary sm" onclick="saveFamilyMemory()">保存记忆</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>家庭共享备注（所有成员对话可见）</label>
+            <textarea id="memSharedNotes" rows="3"></textarea>
+          </div>
+          <div id="memMembersList" class="member-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 声纹与对话记录 -->
+    <section class="page" id="page-voice">
+      <div class="card">
+        <div class="card-hd">
+          <h3>🎙️ 3D-Speaker 家庭成员声纹</h3>
+          <span class="muted xs">随时对音箱说「我是XX，记住我的声音」即可新增或强化声纹</span>
+        </div>
+        <div id="vpGrid" class="vp-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <h3>💬 最近语音对话记录</h3>
+          <div class="btn-row">
+            <button class="btn ghost sm" onclick="loadVoicePage()">刷新</button>
+            <button class="btn danger sm" onclick="clearChatHistory()">清空记录</button>
+          </div>
+        </div>
+        <div id="chatStream" class="chat-stream"></div>
+      </div>
+    </section>
+
+    <!-- 6. 曲库与安全 -->
+    <section class="page" id="page-music">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-hd">
+            <h3>🎵 本地音箱曲库</h3>
+            <span class="pill" id="musicTotalBadge">0 首</span>
+          </div>
+          <div id="musicLastPlan" class="muted sm mb-10"></div>
+          <div class="inline-form mb-12">
+            <input id="musicSearchInput" placeholder="搜索歌曲、儿歌或故事名..." style="flex:1" oninput="loadMusicPage()" />
+          </div>
+          <div id="musicList" class="music-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>🔐 控制台安全设置</h3>
+          </div>
+          <div class="field">
+            <label>当前密码</label>
+            <input id="pwOld" type="password" />
+          </div>
+          <div class="field">
+            <label>新密码（至少 6 位）</label>
+            <input id="pwNew" type="password" />
+          </div>
+          <button class="btn primary" onclick="changePassword()">更新管理员密码</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast"></div>
+<script src="/assets/app.js"></script>
+</body>
+</html>

@@ -15,6 +15,10 @@ data/
 **/data/
 !devices/we60c2/app/app/src/main/java/com/homecortex/tv/data/
 !devices/we60c2/app/app/src/main/java/com/homecortex/tv/data/**
+!tv-source-hub/data/
+!tv-source-hub/data/default_seeds.json
+tv-source-hub/data/secrets.json
+tv-source-hub/data/live.m3u
 *.db
 *.sqlite
 *.pcm

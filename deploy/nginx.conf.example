@@ -1,6 +1,6 @@
 map $http_upgrade $connection_upgrade {
     default upgrade;
-    ''      close;
+    ""      close;
 }
 
 server {
@@ -12,7 +12,7 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/your-domain.example.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
-    # Secret-path WSS endpoint for HomeCortex voice terminals (OH2P, ESP32, etc.)
+    # Secret-path WSS endpoint for HomeCortex voice terminals (OH2P, we60c2 TV, etc.)
     location = /realtime/v1/YOUR_REALTIME_TOKEN {
         proxy_pass http://127.0.0.1:8006/realtime/v1/YOUR_REALTIME_TOKEN;
         proxy_http_version 1.1;
@@ -27,14 +27,25 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # HomeCortex TV Remote Management Console (reuses web console login token)
-    location /tv {
-        proxy_pass http://127.0.0.1:8007;
+    # HomeCortex TV Source Hub (MacCMS VOD Aggregator, Live M3U & Ad-Free M3U8 Proxy)
+    location ~ ^/tv/(vod/|live/|m3u8$|public-live\.m3u$) {
+        proxy_pass http://127.0.0.1:8008;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
-        proxy_read_timeout 60s;
+        proxy_read_timeout 30s;
+    }
+
+    # HomeCortex Unified Management Console (SPA + REST API)
+    location / {
+        proxy_pass http://127.0.0.1:8007;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 90s;
     }
 }

@@ -1,0 +1,17 @@
+[Unit]
+Description=HomeCortex TV Source Hub (Auto-Crawl, Health Probe & Ad-Free Proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tv-source-hub
+EnvironmentFile=/opt/tv-source-hub/.env
+ExecStart=/opt/tv-source-hub/.venv/bin/python -m tv_hub
+Restart=always
+RestartSec=5
+MemoryMax=300M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

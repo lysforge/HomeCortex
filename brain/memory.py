@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 import httpx
 
-from db import AgentContext, _connect
+from db import AgentContext, update_agent_summary
 
 log = logging.getLogger("realtime.memory")
 
@@ -322,15 +322,7 @@ class FamilyMemoryStore:
 
             summary_text = str(parsed.get("summary_text") or "").strip()
             if summary_text:
-                conn = _connect()
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "UPDATE ai_agent SET summary_memory=%s, updated_at=NOW() WHERE id=%s",
-                            (summary_text[:2000], ctx.agent_id),
-                        )
-                finally:
-                    conn.close()
+                update_agent_summary(ctx.agent_id, summary_text)
             log.info("Structured family_memory updated (members=%d, summary=%d chars)", len(data.get("members") or {}), len(summary_text))
         except Exception as e:
             log.warning("update_after_session failed: %s", e)

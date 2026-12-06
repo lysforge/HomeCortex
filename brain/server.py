@@ -18,6 +18,7 @@ from db import (
     load_agent_context,
     load_voiceprints,
     save_chat_record,
+    upsert_device,
 )
 from greetings import GreetingCache, REALTIME_MODEL, REALTIME_URL
 from memory import family_memory
@@ -28,6 +29,7 @@ from music import (
     save_last_music_plan,
     stream_music_plan_pcm24,
 )
+from runtime_state import speaker_registry
 from tools import TOOL_SCHEMAS, execute_tool, get_morning_weather_hint
 from tvbox import tvbox_hub
 from tvbox_web import start_tvbox_admin_server
@@ -1060,6 +1062,8 @@ async def handle_client(ws: ServerConnection) -> None:
     device_id = req_headers.get("Device-Id", DEFAULT_DEVICE_ID)
     log.info("Device connected: %s remote=%s", device_id, ws.remote_address)
     session = DeviceSession(ws, device_id)
+    speaker_registry.register(session.device_id, remote=str(ws.remote_address), session_ref=session)
+    asyncio.create_task(asyncio.to_thread(upsert_device, session.device_id, device_kind="speaker", agent_id=session.ctx.agent_id))
 
     try:
         await session.send_json({
@@ -1084,7 +1088,13 @@ async def handle_client(ws: ServerConnection) -> None:
                     await tvbox_hub.handle_ws(ws, initial_hello=data)
                     return
                 if data.get("device_id"):
-                    session.device_id = str(data["device_id"])
+                    old_id = session.device_id
+                    new_id = str(data["device_id"])
+                    if new_id != old_id:
+                        speaker_registry.unregister(old_id, session_ref=session)
+                        session.device_id = new_id
+                        speaker_registry.register(new_id, remote=str(ws.remote_address), session_ref=session)
+                        asyncio.create_task(asyncio.to_thread(upsert_device, new_id, device_kind="speaker", agent_id=session.ctx.agent_id))
                 await session.send_json({
                     "type": "hello_ok",
                     "model": REALTIME_MODEL,
@@ -1109,12 +1119,14 @@ async def handle_client(ws: ServerConnection) -> None:
                 log.info("Session end: %s", data.get("reason"))
                 await session.close_upstream(save_memory=True)
             elif mtype == "ping":
+                speaker_registry.touch(session.device_id, speaker=session.current_speaker_name)
                 await session.send_json({"type": "pong"})
     except websockets.ConnectionClosed as e:
         log.info("Device disconnected (%s): code=%s reason=%s", session.device_id, e.code, e.reason)
     except Exception as e:
         log.exception("Device handler error: %s", e)
     finally:
+        speaker_registry.unregister(session.device_id, session_ref=session)
         await session.stop_music()
         await session.close_upstream(save_memory=True)
 

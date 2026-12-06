@@ -1,0 +1,752 @@
+/* HomeCortex 统一控制台前端逻辑（原生 ES6，零打包依赖） */
+
+const state = {
+  user: null,
+  page: "overview",
+  overview: null,
+  hubOverview: null,
+  hubVod: [],
+  hubLiveChannels: [],
+  hubSeeds: [],
+  tvDevices: [],
+  tvBoxConfig: null,
+  memory: null,
+};
+
+const PAGE_META = {
+  overview: ["全屋总览", "实时设备心跳、云端片源健康与语音大脑状态"],
+  sourcehub: ["云端片源池", "上游种子自动爬取、三级测活自愈、IPv4 直播优选与去广告"],
+  tv: ["客厅电视遥控", "聚合搜片起播、自由推流、物理遥控与私有片库"],
+  brain: ["大脑与家庭记忆", "实时语音人格提示词、模型密钥与每位家人的独立成长记忆"],
+  voice: ["声纹与对话记录", "3D-Speaker 家庭成员声纹管理与语音对话回放"],
+  music: ["曲库与安全", "本地音频故事曲库浏览与控制台密码管理"],
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function fmtTime(ts) {
+  if (!ts) return "从未";
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return "-";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+let _toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => { el.style.display = "none"; }, 3200);
+}
+
+function getToken() {
+  return localStorage.getItem("hc_token") || "";
+}
+
+async function api(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  const tok = getToken();
+  if (tok && !headers.Authorization) {
+    headers.Authorization = "Bearer " + tok;
+  }
+  if (opts.body && typeof opts.body === "object" && !(opts.body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(url, Object.assign({}, opts, { headers, credentials: "same-origin" }));
+  if (resp.status === 401) {
+    showLogin();
+    throw new Error("未登录或登录已过期");
+  }
+  const ct = resp.headers.get("Content-Type") || "";
+  if (ct.includes("application/json")) {
+    return await resp.json();
+  }
+  return await resp.text();
+}
+
+function showLogin() {
+  document.getElementById("appShell").style.display = "none";
+  document.getElementById("loginView").style.display = "grid";
+}
+
+function showApp(username) {
+  state.user = username;
+  document.getElementById("userNameLabel").textContent = username;
+  document.getElementById("userAvatar").textContent = (username || "A").slice(0, 1).toUpperCase();
+  document.getElementById("loginView").style.display = "none";
+  document.getElementById("appShell").style.display = "grid";
+}
+
+function navigate(page) {
+  state.page = page;
+  document.querySelectorAll(".nav-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.page === page);
+  });
+  document.querySelectorAll(".page").forEach((sec) => {
+    sec.classList.toggle("active", sec.id === "page-" + page);
+  });
+  const [title, sub] = PAGE_META[page] || ["HomeCortex", ""];
+  document.getElementById("pageTitle").textContent = title;
+  document.getElementById("pageSubtitle").textContent = sub;
+  document.getElementById("sidebar").classList.remove("open");
+  loadCurrentPage();
+}
+
+async function loadCurrentPage() {
+  try {
+    if (state.page === "overview") await loadOverview();
+    else if (state.page === "sourcehub") await loadSourceHub();
+    else if (state.page === "tv") await loadTvPage();
+    else if (state.page === "brain") await loadBrainAndMemory();
+    else if (state.page === "voice") await loadVoicePage();
+    else if (state.page === "music") await loadMusicPage();
+  } catch (err) {
+    if (!String(err.message).includes("未登录")) toast("加载失败：" + err.message);
+  }
+}
+
+/* ==================== 1. 全屋总览 ==================== */
+async function loadOverview() {
+  const data = await api("/api/overview");
+  if (!data.ok) return;
+  state.overview = data;
+  const b = data.brain || {};
+  const hubStats = (data.tv_hub && data.tv_hub.stats) || {};
+  const hubUrls = (data.tv_hub && data.tv_hub.urls) || {};
+  const tvs = data.tv_devices || [];
+  const speakers = data.speakers || [];
+  const onlineSpeakers = speakers.filter((s) => s.online).length;
+
+  document.getElementById("navHubBadge").textContent = `${hubStats.vod_healthy || 0}/${hubStats.live_snapshot_channels || 0}`;
+  document.getElementById("ovBrainModel").textContent = `${b.model || "-"} · ${b.voice || "Tina"}`;
+
+  document.getElementById("overviewKpis").innerHTML = `
+    <div class="kpi">
+      <div class="kpi-label">点播活跃健康源</div>
+      <div class="kpi-val">${hubStats.vod_healthy ?? "-"}</div>
+      <div class="kpi-sub">总候选 ${hubStats.vod_total ?? 0} 个 · 自动测活优选</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">直播可用频道</div>
+      <div class="kpi-val">${hubStats.live_snapshot_channels ?? "-"}</div>
+      <div class="kpi-sub">健康线路 ${hubStats.live_streams_healthy ?? 0} 条 · IPv4 优先</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">家庭成员声纹 / 记忆</div>
+      <div class="kpi-val">${b.voiceprints_count ?? 0} / ${b.memory_members_count ?? 0}</div>
+      <div class="kpi-sub">3D-Speaker ONNX 实时识人</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">在线终端 / 本地曲库</div>
+      <div class="kpi-val">${onlineSpeakers + tvs.length} / ${b.music_count ?? 0}</div>
+      <div class="kpi-sub">音箱 ${onlineSpeakers} 在线 · 电视 ${tvs.length} 在线</div>
+    </div>
+  `;
+
+  const tvBadge = document.getElementById("ovTvBadge");
+  const tvBody = document.getElementById("ovTvBody");
+  if (tvs.length > 0) {
+    const tv = tvs[0];
+    const st = tv.state || {};
+    tvBadge.className = "pill ok";
+    tvBadge.textContent = `在线 · ${tv.name}`;
+    const playingText = st.playing
+      ? `正在播放：${st.title || st.channel || "视频流"} ${st.episode || ""}`
+      : "当前空闲（主页待命）";
+    tvBody.innerHTML = `
+      <div class="list-row">
+        <div>
+          <div style="font-weight:600">${esc(playingText)}</div>
+          <div class="muted xs mt-10">型号 ${esc(tv.model)} · 音量 ${st.volume ?? "-"}% · 盒子已加载 ${st.channels_count ?? 0} 频道 / ${st.vod_sources_count ?? 0} 点播源</div>
+        </div>
+        <span class="pill accent mono">${esc(tv.local_url || "")}</span>
+      </div>
+    `;
+  } else {
+    tvBadge.className = "pill down";
+    tvBadge.textContent = "离线";
+    tvBody.innerHTML = `<p class="muted sm">当前未检测到客厅电视盒子在线，请确认盒子已通电联网。</p>`;
+  }
+
+  const spkEl = document.getElementById("ovSpeakerList");
+  if (speakers.length === 0) {
+    spkEl.innerHTML = `<p class="muted sm">暂无语音终端登记。</p>`;
+  } else {
+    spkEl.innerHTML = speakers.map((s) => `
+      <div class="list-row">
+        <div>
+          <div style="font-weight:600">
+            <span class="dot ${s.online ? "ok" : "off"}" style="margin-right:6px"></span>
+            ${esc(s.alias || s.device_id)}
+          </div>
+          <div class="muted xs">${esc(s.device_id)} ${s.board ? "· " + esc(s.board) : ""} ${s.last_speaker ? "· 最近对话：" + esc(s.last_speaker) : ""}</div>
+        </div>
+        <span class="pill ${s.online ? "ok" : ""}">${s.online ? "在线" : "离线"}</span>
+      </div>
+    `).join("");
+  }
+
+  document.getElementById("ovHubSummary").innerHTML = hubUrls.vod_cms_url ? `
+    <div class="url-card">
+      <div class="xs muted">云端聚合点播接口（MacCMS JSON · 自动搜片重排 + 去广告）</div>
+      <code>${esc(hubUrls.vod_cms_url)}</code>
+    </div>
+    <div class="url-card">
+      <div class="xs muted">云端优选直播源（M3U · 归一化多线容错）</div>
+      <code>${esc(hubUrls.live_m3u_url)}</code>
+    </div>
+  ` : `<p class="muted sm">tv-source-hub 尚未连接，请检查 8008 端口服务状态。</p>`;
+}
+
+/* ==================== 2. 云端片源池 ==================== */
+async function loadSourceHub() {
+  const [ov, vodRes, liveRes, seedRes] = await Promise.all([
+    api("/api/tv-hub/overview"),
+    api("/api/tv-hub/vod-sources"),
+    api("/api/tv-hub/live-channels"),
+    api("/api/tv-hub/seeds"),
+  ]);
+  state.hubOverview = ov;
+  state.hubVod = vodRes.sources || [];
+  state.hubLiveChannels = liveRes.channels || [];
+  state.hubSeeds = seedRes.seeds || [];
+
+  const st = ov.stats || {};
+  document.getElementById("navHubBadge").textContent = `${st.vod_healthy || 0}/${st.live_snapshot_channels || 0}`;
+
+  renderHubVodTable();
+  populateHubLiveGroups();
+  renderHubLiveChannels();
+  renderHubSeedsTable();
+  renderHubRuns(ov.recent_runs || []);
+}
+
+function renderHubVodTable() {
+  const tbody = document.getElementById("hubVodTable");
+  if (!state.hubVod.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无点播源，请点击上方「全量爬取+测活」</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.hubVod.map((s) => {
+    const stCls = s.status === "healthy" ? "ok" : (s.status === "down" ? "down" : "warn");
+    const stTxt = s.status === "healthy" ? "健康" : (s.status === "down" ? "熔断" : (s.status === "degraded" ? "降级" : "待测"));
+    return `
+      <tr>
+        <td><span class="pill ${stCls}">${stTxt}</span></td>
+        <td style="font-weight:600">${esc(s.name)}</td>
+        <td class="mono">${s.latency_ms ? s.latency_ms + "ms" : "-"}</td>
+        <td class="mono">${Number(s.score || 0).toFixed(1)}</td>
+        <td class="xs">${esc(s.sample_title || s.last_error || "-")}</td>
+        <td class="url-cell" title="${esc(s.base_url)}">${esc(s.base_url)}</td>
+        <td>
+          <div class="btn-row">
+            <button class="btn ghost sm" onclick="probeSingleVod(${s.id})">测活</button>
+            <button class="btn ghost sm" onclick="toggleHubVod(${s.id}, ${s.enabled ? "false" : "true"})">${s.enabled ? "禁用" : "启用"}</button>
+            <button class="btn danger sm" onclick="deleteHubVod(${s.id})">删</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function populateHubLiveGroups() {
+  const sel = document.getElementById("hubLiveGroupFilter");
+  const prev = sel.value || "";
+  const groups = Array.from(new Set(state.hubLiveChannels.map((c) => c.group))).filter(Boolean);
+  sel.innerHTML = `<option value="">全部分组 (${state.hubLiveChannels.length})</option>` +
+    groups.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
+  sel.value = prev;
+}
+
+function renderHubLiveChannels() {
+  const grp = document.getElementById("hubLiveGroupFilter").value;
+  const kw = document.getElementById("hubLiveSearch").value.trim().toLowerCase();
+  const list = state.hubLiveChannels.filter((c) =>
+    (!grp || c.group === grp) && (!kw || c.name.toLowerCase().includes(kw))
+  );
+  const grid = document.getElementById("hubLiveGrid");
+  if (!list.length) {
+    grid.innerHTML = `<p class="muted sm">暂无匹配的已测活频道。</p>`;
+    return;
+  }
+  grid.innerHTML = list.map((c) => `
+    <button class="ch-tile" onclick='playLiveOnTv(${JSON.stringify(c.name)})'>
+      <div class="ch-name">${esc(c.name)}</div>
+      <div class="ch-meta">${esc(c.group)} · ${c.streams_count}线 · ${c.best_latency_ms}ms ${c.best_resolution ? "· " + esc(c.best_resolution) : ""}</div>
+    </button>
+  `).join("");
+}
+
+function renderHubSeedsTable() {
+  const tbody = document.getElementById("hubSeedTable");
+  tbody.innerHTML = state.hubSeeds.map((s) => `
+    <tr>
+      <td><span class="pill accent">${esc(s.kind)}</span></td>
+      <td style="font-weight:600">${esc(s.name)}</td>
+      <td class="xs muted">${fmtTime(s.last_crawled_at)} (${esc(s.last_status)})</td>
+      <td class="mono">${s.discovered_count ?? 0}</td>
+      <td class="url-cell" title="${esc(s.url)}">${esc(s.url)}</td>
+      <td>
+        <div class="btn-row">
+          <button class="btn ghost sm" onclick="toggleHubSeed(${s.id}, ${s.enabled ? "false" : "true"})">${s.enabled ? "禁用" : "启用"}</button>
+          <button class="btn danger sm" onclick="deleteHubSeed(${s.id})">删</button>
+        </div>
+      </td>
+    </tr>
+  `).join("");
+}
+
+function renderHubRuns(runs) {
+  const el = document.getElementById("hubRunsList");
+  if (!runs.length) {
+    el.innerHTML = `<p class="muted sm">暂无巡检日志。</p>`;
+    return;
+  }
+  el.innerHTML = runs.map((r) => `
+    <div class="list-row">
+      <div>
+        <span class="pill ${r.ok ? "ok" : "warn"}">${esc(r.run_type)}</span>
+        <span class="xs muted" style="margin-left:8px">${fmtTime(r.started_at)}</span>
+      </div>
+      <div class="xs mono muted">${esc(JSON.stringify(r.summary || {}))}</div>
+    </div>
+  `).join("");
+}
+
+async function triggerHubAction(action) {
+  toast("已提交后台任务，正在执行...");
+  const res = await api(`/api/tv-hub/actions/${action}`, { method: "POST" });
+  toast(res.message || "任务已触发");
+  setTimeout(() => loadCurrentPage(), 2500);
+}
+
+async function syncBoxToHub() {
+  toast("正在同步云端稳定源到客厅电视盒子...");
+  const res = await api("/api/tv-hub/actions/sync-box", { method: "POST", body: { keep_private_vod: true } });
+  toast(res.message || (res.ok ? "同步成功" : "同步失败"));
+  if (res.ok) loadCurrentPage();
+}
+
+async function probeSingleVod(id) {
+  toast("正在三级测活该点播站...");
+  const res = await api(`/api/tv-hub/vod-sources/${id}/probe`, { method: "POST" });
+  const r = res.result || {};
+  toast(r.ok ? `健康 (${r.latency_ms}ms) 样片：${r.sample_title || "-"}` : `失败：${r.error || "不可达"}`);
+  await loadSourceHub();
+}
+
+async function addHubVodSource() {
+  const name = document.getElementById("newVodName").value.trim();
+  const base_url = document.getElementById("newVodUrl").value.trim();
+  if (!base_url) return toast("请输入采集站 API 地址");
+  const res = await api("/api/tv-hub/vod-sources", { method: "POST", body: { name, base_url } });
+  if (!res.ok) return toast(res.message || "添加失败");
+  document.getElementById("newVodName").value = "";
+  document.getElementById("newVodUrl").value = "";
+  toast("已添加到候选池");
+  await loadSourceHub();
+}
+
+async function toggleHubVod(id, enabled) {
+  await api(`/api/tv-hub/vod-sources/${id}`, { method: "PATCH", body: { enabled } });
+  await loadSourceHub();
+}
+
+async function deleteHubVod(id) {
+  await api(`/api/tv-hub/vod-sources/${id}`, { method: "DELETE" });
+  toast("已删除点播源");
+  await loadSourceHub();
+}
+
+async function addHubSeed() {
+  const kind = document.getElementById("newSeedKind").value;
+  const name = document.getElementById("newSeedName").value.trim();
+  const url = document.getElementById("newSeedUrl").value.trim();
+  if (!url) return toast("请输入种子地址");
+  const res = await api("/api/tv-hub/seeds", { method: "POST", body: { kind, name, url } });
+  toast(res.message || "已添加");
+  document.getElementById("newSeedName").value = "";
+  document.getElementById("newSeedUrl").value = "";
+  await loadSourceHub();
+}
+
+async function toggleHubSeed(id, enabled) {
+  await api(`/api/tv-hub/seeds/${id}`, { method: "PATCH", body: { enabled } });
+  await loadSourceHub();
+}
+
+async function deleteHubSeed(id) {
+  await api(`/api/tv-hub/seeds/${id}`, { method: "DELETE" });
+  toast("已删除种子");
+  await loadSourceHub();
+}
+
+/* ==================== 3. 客厅电视遥控与点播 ==================== */
+async function tvRpc(cmd, params = {}) {
+  const devSel = document.getElementById("tvDeviceSelect");
+  const device_id = devSel && devSel.value ? devSel.value : "";
+  return await api("/tv/api/rpc", { method: "POST", body: { cmd, params, device_id } });
+}
+
+async function tvCtrl(action, extra = {}) {
+  const res = await tvRpc("control", Object.assign({ action }, extra));
+  toast(res.message || "已发送指令");
+}
+
+async function playLiveOnTv(channelName) {
+  const res = await tvRpc("play_live", { query: channelName });
+  toast(res.message || `已切台至 ${channelName}`);
+}
+
+async function loadTvPage() {
+  const devRes = await api("/tv/api/devices");
+  state.tvDevices = devRes.devices || [];
+  const sel = document.getElementById("tvDeviceSelect");
+  sel.innerHTML = state.tvDevices.length
+    ? state.tvDevices.map((d) => `<option value="${esc(d.device_id)}">${esc(d.name)} (${esc(d.device_id)})</option>`).join("")
+    : `<option value="">暂无在线电视盒子</option>`;
+
+  if (state.tvDevices.length) {
+    const cfgRes = await tvRpc("get_config", {});
+    if (cfgRes.ok && cfgRes.config) {
+      state.tvBoxConfig = cfgRes.config;
+      const tags = (cfgRes.config.vod_sources || []).map((s) =>
+        `<span class="pill">${esc(s.type)} · ${esc(s.name)}</span>`
+      ).join("");
+      document.getElementById("tvBoxCurrentSources").innerHTML = tags || `<span class="muted xs">盒子里暂无点播源</span>`;
+    }
+  }
+}
+
+async function searchTvVod() {
+  const q = document.getElementById("tvSearchInput").value.trim();
+  if (!q) return toast("请输入搜索词");
+  toast("正在搜索...");
+  const res = await tvRpc("search_vod", { query: q });
+  const box = document.getElementById("tvVodResults");
+  const items = res.items || [];
+  if (!items.length) {
+    box.innerHTML = `<p class="muted sm">未找到「${esc(q)}」相关片源。</p>`;
+    return;
+  }
+  box.innerHTML = items.map((it) => `
+    <div class="vod-card">
+      <div style="font-weight:600;font-size:14px">${esc(it.title)}</div>
+      <div class="muted xs">${esc(it.source_name || "")} · ${esc(it.remarks || (it.episodes_count + "集"))}</div>
+      <button class="btn primary sm" style="margin-top:auto" onclick='playVodOnTv(${JSON.stringify(it.title)})'>▶ 客厅电视播放</button>
+    </div>
+  `).join("");
+}
+
+async function playVodOnTv(title) {
+  const res = await tvRpc("play_vod", { query: title });
+  toast(res.message || "已推送播放");
+}
+
+async function quickPlayTv(cmd) {
+  const q = document.getElementById("tvSearchInput").value.trim();
+  if (!q) return toast("请输入影片名");
+  const res = await tvRpc(cmd, { query: q });
+  toast(res.message || "已执行");
+}
+
+async function quickPushUrl() {
+  const q = document.getElementById("tvDirectUrlInput").value.trim();
+  if (!q) return toast("请输入频道名或流地址");
+  const cmd = q.startsWith("http") ? "play_url" : "play_live";
+  const res = await tvRpc(cmd, { query: q });
+  toast(res.message || "已推送");
+}
+
+async function addPrivateBoxVod() {
+  if (!state.tvBoxConfig) return toast("电视盒子不在线");
+  const type = document.getElementById("privSrcType").value;
+  const name = document.getElementById("privSrcName").value.trim();
+  const base_url = document.getElementById("privSrcUrl").value.trim();
+  const token = document.getElementById("privSrcToken").value.trim();
+  if (!name || !base_url) return toast("请填写名称和服务地址");
+  const cfg = Object.assign({}, state.tvBoxConfig);
+  cfg.vod_sources = (cfg.vod_sources || []).concat([{ name, type, base_url, token, username: "", password: "", enabled: true }]);
+  const res = await tvRpc("save_config", { config: cfg });
+  toast(res.message || "已保存到盒子");
+  if (res.ok) await loadTvPage();
+}
+
+/* ==================== 4. 大脑与家庭记忆 ==================== */
+async function loadBrainAndMemory() {
+  const [brRes, memRes] = await Promise.all([api("/api/brain/config"), api("/api/memory")]);
+  const c = brRes.config || {};
+  document.getElementById("brAgentName").value = c.agent_name || "";
+  document.getElementById("brVoiceName").value = c.voice_name || "Tina";
+  document.getElementById("brSystemPrompt").value = c.system_prompt || "";
+  document.getElementById("brSummaryMemory").value = c.summary_memory || "";
+  document.getElementById("brDashMask").textContent = c.dashscope_api_key_masked ? `(已配置 ${c.dashscope_api_key_masked})` : "(未配置)";
+  document.getElementById("brDsMask").textContent = c.deepseek_api_key_masked ? `(已配置 ${c.deepseek_api_key_masked})` : "(未配置)";
+  document.getElementById("brDashKey").value = "";
+  document.getElementById("brDsKey").value = "";
+  document.getElementById("brDsUrl").value = c.deepseek_base_url || "";
+  document.getElementById("brDsModel").value = c.deepseek_model || "";
+
+  state.memory = memRes.memory || { shared_notes: "", members: {} };
+  document.getElementById("memSharedNotes").value = state.memory.shared_notes || "";
+  renderMemoryMembers();
+}
+
+function renderMemoryMembers() {
+  const wrap = document.getElementById("memMembersList");
+  const members = (state.memory && state.memory.members) || {};
+  const names = Object.keys(members);
+  if (!names.length) {
+    wrap.innerHTML = `<p class="muted sm">暂无成员档案，语音对话或点上方按钮即可创建。</p>`;
+    return;
+  }
+  wrap.innerHTML = names.map((name) => {
+    const m = members[name] || {};
+    const likes = (m.likes || []).join("、");
+    const dislikes = (m.dislikes || []).join("、");
+    const words = ((m.learning && m.learning.review_next) || []).join(", ");
+    return `
+      <div class="member-card" data-member="${esc(name)}">
+        <div class="card-hd" style="margin-bottom:8px">
+          <div>
+            <strong>${esc(name)}</strong>
+            <span class="pill ${m.role === "child" ? "accent" : ""}" style="margin-left:6px">${m.role === "child" ? "儿童" : "成人"}</span>
+          </div>
+          <button class="btn danger sm" onclick='removeMemoryMember(${JSON.stringify(name)})'>删除</button>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>身份角色</label>
+            <select onchange='updateMemField(${JSON.stringify(name)},"role",this.value)'>
+              <option value="adult" ${m.role !== "child" ? "selected" : ""}>成人</option>
+              <option value="child" ${m.role === "child" ? "selected" : ""}>儿童（启用21点睡前柔和模式）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>简介</label>
+            <input value="${esc(m.introduce || "")}" oninput='updateMemField(${JSON.stringify(name)},"introduce",this.value)' />
+          </div>
+        </div>
+        <div class="field">
+          <label>喜好（顿号或逗号分隔）</label>
+          <input value="${esc(likes)}" oninput='updateMemList(${JSON.stringify(name)},"likes",this.value)' />
+        </div>
+        <div class="field">
+          <label>忌讳/不喜欢</label>
+          <input value="${esc(dislikes)}" oninput='updateMemList(${JSON.stringify(name)},"dislikes",this.value)' />
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label>待复习英语词（逗号分隔）</label>
+          <input value="${esc(words)}" oninput='updateMemWords(${JSON.stringify(name)},this.value)' />
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function updateMemField(name, key, val) {
+  if (!state.memory.members[name]) return;
+  state.memory.members[name][key] = val;
+}
+function updateMemList(name, key, val) {
+  if (!state.memory.members[name]) return;
+  state.memory.members[name][key] = val.split(/[、,，\s]+/).map((x) => x.trim()).filter(Boolean);
+}
+function updateMemWords(name, val) {
+  if (!state.memory.members[name]) return;
+  state.memory.members[name].learning = state.memory.members[name].learning || { learned_words: [], review_next: [], notes: "" };
+  state.memory.members[name].learning.review_next = val.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+}
+function addMemoryMember() {
+  const name = prompt("请输入家庭成员称呼（如：妈妈、宝宝）：");
+  if (!name || !name.trim()) return;
+  const clean = name.trim();
+  state.memory.members = state.memory.members || {};
+  if (!state.memory.members[clean]) {
+    state.memory.members[clean] = {
+      role: "adult", introduce: "", likes: [], dislikes: [],
+      learning: { learned_words: [], review_next: [], notes: "" },
+      recent_topics: [], recent_songs: [],
+    };
+  }
+  renderMemoryMembers();
+}
+function removeMemoryMember(name) {
+  if (!confirm(`确认移除「${name}」的记忆档案？`)) return;
+  delete state.memory.members[name];
+  renderMemoryMembers();
+}
+
+async function saveBrainConfig() {
+  const body = {
+    agent_name: document.getElementById("brAgentName").value.trim(),
+    voice_name: document.getElementById("brVoiceName").value.trim(),
+    system_prompt: document.getElementById("brSystemPrompt").value,
+    summary_memory: document.getElementById("brSummaryMemory").value,
+    dashscope_api_key: document.getElementById("brDashKey").value.trim(),
+    deepseek_api_key: document.getElementById("brDsKey").value.trim(),
+    deepseek_base_url: document.getElementById("brDsUrl").value.trim(),
+    deepseek_model: document.getElementById("brDsModel").value.trim(),
+  };
+  const res = await api("/api/brain/config", { method: "PUT", body });
+  toast(res.message || "已保存");
+  await loadBrainAndMemory();
+}
+
+async function saveFamilyMemory() {
+  state.memory.shared_notes = document.getElementById("memSharedNotes").value;
+  const res = await api("/api/memory", { method: "PUT", body: { memory: state.memory } });
+  toast(res.message || "记忆已保存");
+}
+
+/* ==================== 5. 声纹与对话记录 ==================== */
+async function loadVoicePage() {
+  const [vpRes, chatRes] = await Promise.all([api("/api/voiceprints"), api("/api/chats?limit=60")]);
+  const vps = vpRes.voiceprints || [];
+  const vpGrid = document.getElementById("vpGrid");
+  if (!vps.length) {
+    vpGrid.innerHTML = `<p class="muted sm">尚未录入声纹，对着音箱说「我是XX，记住我的声音」即可自动采集。</p>`;
+  } else {
+    vpGrid.innerHTML = vps.map((v) => `
+      <div class="vp-card">
+        <div class="card-hd" style="margin-bottom:8px">
+          <strong>${esc(v.source_name)}</strong>
+          <button class="btn danger sm" onclick='deleteVoiceprint(${JSON.stringify(v.id)}, ${JSON.stringify(v.source_name)})'>删除</button>
+        </div>
+        <div class="muted xs">${esc(v.introduce || "无简介")} · 更新于 ${fmtTime(v.updated_at)}</div>
+        ${v.audio_id ? `<audio controls preload="none" src="/api/audio/${encodeURIComponent(v.audio_id)}"></audio>` : ""}
+      </div>
+    `).join("");
+  }
+
+  const chats = chatRes.chats || [];
+  const stream = document.getElementById("chatStream");
+  if (!chats.length) {
+    stream.innerHTML = `<p class="muted sm">暂无语音对话记录。</p>`;
+  } else {
+    stream.innerHTML = chats.map((c) => {
+      const isUser = Number(c.chat_type) === 1;
+      return `
+        <div class="chat-row ${isUser ? "user" : "bot"}">
+          <div class="xs muted" style="margin-bottom:4px">
+            <strong>${isUser ? "家人" : "HomeCortex"}</strong> · ${fmtTime(c.created_at)}
+          </div>
+          <div style="font-size:13.5px;line-height:1.5">${esc(c.content)}</div>
+          ${c.audio_id ? `<audio controls preload="none" style="height:28px;margin-top:6px;width:240px" src="/api/audio/${encodeURIComponent(c.audio_id)}"></audio>` : ""}
+        </div>
+      `;
+    }).join("");
+  }
+}
+
+async function deleteVoiceprint(id, name) {
+  if (!confirm(`确认删除「${name}」的 3D-Speaker 声纹？`)) return;
+  const res = await api(`/api/voiceprints/${encodeURIComponent(id)}`, { method: "DELETE" });
+  toast(res.message || "已删除");
+  await loadVoicePage();
+}
+
+async function clearChatHistory() {
+  if (!confirm("确认清空全部历史对话记录？（声纹样本音频不会被删除）")) return;
+  const res = await api("/api/chats", { method: "DELETE" });
+  toast(res.message || "已清空");
+  await loadVoicePage();
+}
+
+/* ==================== 6. 曲库与安全 ==================== */
+async function loadMusicPage() {
+  const q = document.getElementById("musicSearchInput").value.trim();
+  const res = await api(`/api/music?q=${encodeURIComponent(q)}`);
+  document.getElementById("musicTotalBadge").textContent = `${res.total || 0} 首`;
+  const lp = res.last_plan;
+  document.getElementById("musicLastPlan").textContent = lp
+    ? `上次播放：${lp.current_title}（模式 ${lp.mode} · 第 ${lp.index + 1}/${lp.total} 首）`
+    : "暂无上次播放记录";
+  const list = res.tracks || [];
+  document.getElementById("musicList").innerHTML = list.length
+    ? list.map((t) => `<div class="music-row">${esc(t)}</div>`).join("")
+    : `<p class="muted sm">未找到匹配音频。</p>`;
+}
+
+async function changePassword() {
+  const old_password = document.getElementById("pwOld").value;
+  const new_password = document.getElementById("pwNew").value;
+  if (!old_password || !new_password) return toast("请填写当前密码和新密码");
+  const res = await api("/api/auth/password", { method: "POST", body: { old_password, new_password } });
+  toast(res.message || (res.ok ? "修改成功" : "修改失败"));
+  if (res.ok) {
+    document.getElementById("pwOld").value = "";
+    document.getElementById("pwNew").value = "";
+  }
+}
+
+/* ==================== 启动绑定 ==================== */
+document.getElementById("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("loginErr");
+  errEl.textContent = "";
+  const username = document.getElementById("loginUser").value.trim();
+  const password = document.getElementById("loginPass").value;
+  try {
+    const resp = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+      credentials: "same-origin",
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      errEl.textContent = data.message || "登录失败";
+      return;
+    }
+    localStorage.setItem("hc_token", data.token);
+    showApp(data.username);
+    navigate(location.pathname.startsWith("/tv") ? "sourcehub" : "overview");
+  } catch (err) {
+    errEl.textContent = "网络请求失败：" + err.message;
+  }
+});
+
+document.getElementById("logoutBtn").addEventListener("click", async () => {
+  try { await api("/api/auth/logout", { method: "POST" }); } catch (_) {}
+  localStorage.removeItem("hc_token");
+  showLogin();
+});
+
+document.getElementById("globalRefreshBtn").addEventListener("click", () => loadCurrentPage());
+document.getElementById("menuToggleBtn").addEventListener("click", () => {
+  document.getElementById("sidebar").classList.toggle("open");
+});
+
+document.getElementById("navMenu").addEventListener("click", (e) => {
+  const btn = e.target.closest(".nav-item");
+  if (btn && btn.dataset.page) navigate(btn.dataset.page);
+});
+
+document.getElementById("hubSubTabs").addEventListener("click", (e) => {
+  const btn = e.target.closest(".sub-tab");
+  if (!btn) return;
+  const sub = btn.dataset.sub;
+  document.querySelectorAll(".sub-tab").forEach((b) => b.classList.toggle("active", b.dataset.sub === sub));
+  document.querySelectorAll(".sub-panel").forEach((p) => p.classList.toggle("active", p.id === "hub-sub-" + sub));
+});
+
+(async function boot() {
+  try {
+    const me = await api("/api/auth/me");
+    if (me && me.ok) {
+      showApp(me.username);
+      navigate(location.pathname.startsWith("/tv") ? "sourcehub" : "overview");
+      return;
+    }
+  } catch (_) {}
+  showLogin();
+})();
