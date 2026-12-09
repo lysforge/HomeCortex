@@ -59,6 +59,7 @@ VOICE_NAME = os.environ.get("QWEN_REALTIME_VOICE", "Tina").strip() or "Tina"
 VAD_THRESHOLD = float(os.environ.get("VAD_THRESHOLD", "0.5"))
 VAD_SILENCE_MS = int(os.environ.get("VAD_SILENCE_MS", "1050"))
 DEFAULT_DEVICE_ID = os.environ.get("DEFAULT_DEVICE_ID", "02:00:00:00:00:01")
+UNKNOWN_ASK_COOLDOWN_SECS = int(os.environ.get("UNKNOWN_ASK_COOLDOWN_SECS", "180"))
 
 greeting_cache = GreetingCache(VOICE_NAME)
 
@@ -89,19 +90,19 @@ def _build_instructions(ctx: AgentContext, extra_note: str = "") -> str:
     vac_summary = narwal_hub.prompt_summary()
     if vac_summary:
         parts.append(f"[云鲸扫地机状态] {vac_summary}")
-    if extra_note:
-        parts.append(extra_note)
     parts.append(
         "[核心能力规则]\n"
-        "- 当用户让你记住某人的声音、查看记住谁了、或删除某人声纹时，必须调用 enroll_voiceprint 工具（本人说记住我的声音用 use_next_turn=false；转述让下一个人来说用 use_next_turn=true），绝不能只嘴上答应不调工具。\n"
+        "- 声纹识人与录入铁律：只有下方系统明确给出 [当前说话人声纹已确认：XXX] 时才算认出对方；若出现 [必须执行的打招呼规则]，回复的第一句话必须先亲切叫出对方名字主动打招呼！若下方为 [当前说话人声纹未识别]，严禁根据家庭共享记忆瞎猜对方是谁！只有当用户明确要求「记住我的声音/录声纹/查看记住谁了/删除声纹」或在你刚问过「你是家里哪位」后回答「我是XX」时，才能调用 enroll_voiceprint 工具（本人说用 use_next_turn=false；转述让下一个人来说用 use_next_turn=true），严禁在普通闲聊或听不清的杂音中擅自录声纹！\n"
         "- 音箱自身 vs 客厅电视严格区分：控制小爱音箱音乐/音箱音量时调用 play_music / control_speaker；凡是提到「电视/客厅电视/频道/央视/卫视/剧/电影/动画片/换台/电视声音/电视音量/投屏/关电视」或当前客厅电视正在播放且用户说「声音大一点/小一点/静音/暂停/继续/快进/下一集」时，必须调用 play_tv 或 control_tv 工具，严禁调用 play_music！\n"
         "- 云鲸扫地机器人控制：凡是用户提到「云鲸/扫地机/扫地机器人/扫地/拖地/打扫/清扫/鲸灵托管/回充/回基站/洗拖布/烘干/找扫地机/扫地机电量/耗材」时，必须调用 control_vacuum 工具；支持指定具体房间（如「去扫一下客厅和餐厅」）和模式（鲸灵托管/单扫/单拖/扫拖同时/先扫后拖），严禁只嘴上答应不调工具！\n"
         "- 投放设备不明确时先反问：如果用户只说「播放XX / 放一下XX」，既没说「电视/看/频道/电影/电视剧/动画片」，也没说「音箱/听/歌/儿歌/故事/音乐」，请先简短亲切地反问一句「请问是在电视上放，还是在音箱里放呀？」，等用户回答后再调用对应工具！\n"
         "- 严禁擅自放歌：除非用户明确说出想听歌/儿歌/故事或具体歌名，绝不能因为家庭记忆里写着喜欢周杰伦/贝乐虎，就在听到模糊短句、杂音或电视指令时擅自调用 play_music！\n"
         "- 铁律：严禁在没有实际调用工具的情况下口头声称「已经调大音量」「已经切到CCTV-1」「已经开始播放」「这就给你播XX」——必须先调用对应工具，拿到返回结果后再简短确认；如果用户只说了「电视播放」没说看什么，请反问想看什么，绝不要瞎猜并不调工具假装已播。\n"
-        "- 防误触发：如果听到的内容断断续续、毫无逻辑、明显是电视里的台词或环境背景杂音（不是在对你下指令），绝不要乱切台或乱调音量，直接调用 end_conversation 静默结束对话。\n"
+        "- 防误触发：如果听到的内容断断续续、毫无逻辑、明显是电视里的台词或环境背景杂音，或用户说「没人叫你/没叫你/没事了」，直接调用 end_conversation 结束对话。\n"
         "- 语音播报自然温暖、有情绪起伏、简洁口语化，严禁输出任何星号/井号/列表/括号动作。"
     )
+    if extra_note:
+        parts.append(extra_note)
     return "\n\n".join(parts)
 
 
@@ -139,9 +140,15 @@ class DeviceSession:
 
         self.last_user_pcm: bytes = b""
         self.last_wakeup_pcm: bytes = b""
+        self.last_wakeup_pcm_ts: float = 0.0
+        self.last_wakeup_pcm_used: bool = False
         self.current_speaker_name: str = ""
         self.announced_speaker_name: str = ""
+        self.last_speaker_confirmed_ts: float = 0.0
+        self.unknown_speaker_prompted: bool = False
+        self.last_unknown_prompt_ts: float = 0.0
         self.reinforced_wakeup_this_session: bool = False
+        self._session_updated_ev = asyncio.Event()
         self.should_end: bool = False
 
         # Voice-based next-turn voiceprint enrollment state
@@ -179,6 +186,11 @@ class DeviceSession:
 
     async def close_upstream(self, save_memory: bool = True) -> None:
         self.pending_voiceprint = None
+        self.current_speaker_name = ""
+        self.announced_speaker_name = ""
+        self.last_speaker_confirmed_ts = 0.0
+        self.unknown_speaker_prompted = False
+        self.reinforced_wakeup_this_session = False
         async with self.qwen_lock:
             if self.qwen_reader_task and not self.qwen_reader_task.done():
                 self.qwen_reader_task.cancel()
@@ -210,6 +222,9 @@ class DeviceSession:
         async with self.qwen_lock:
             if self.qwen_ws is not None and self.qwen_ready.is_set():
                 return True
+            self.session_id = uuid.uuid4().hex[:24]
+            self.qwen_ready.clear()
+            self._session_updated_ev.clear()
             try:
                 self.ctx = await asyncio.to_thread(load_agent_context, self.device_id)
             except Exception as e:
@@ -218,12 +233,7 @@ class DeviceSession:
                 log.error("Missing DashScope API key in DB/env!")
                 return False
 
-            self.session_id = uuid.uuid4().hex[:24]
-            self.current_speaker_name = ""
-            self.announced_speaker_name = ""
-            self.reinforced_wakeup_this_session = False
             self.pending_voiceprint = None
-            self.qwen_ready.clear()
             headers = {"Authorization": f"Bearer {self.ctx.dashscope_api_key}"}
             t0 = time.monotonic()
             try:
@@ -283,10 +293,15 @@ class DeviceSession:
         if self.qwen_ws is None:
             return
         try:
+            self._session_updated_ev.clear()
             await self.qwen_ws.send(json.dumps({
                 "type": "session.update",
                 "session": {"instructions": _build_instructions(self.ctx, note)},
             }))
+            try:
+                await asyncio.wait_for(self._session_updated_ev.wait(), timeout=0.35)
+            except asyncio.TimeoutError:
+                pass
         except Exception as e:
             log.warning("session.update note failed: %s", e)
 
@@ -312,6 +327,7 @@ class DeviceSession:
                 pv["name"],
                 pv["introduce"],
                 self.last_user_pcm,
+                replace_existing=True,
             )
             if ok and entry is not None:
                 self.pending_voiceprint = None
@@ -320,6 +336,8 @@ class DeviceSession:
                 family_memory.mark_seen(entry.name)
                 self.current_speaker_name = entry.name
                 self.announced_speaker_name = entry.name
+                self.last_speaker_confirmed_ts = time.monotonic()
+                self.unknown_speaker_prompted = False
                 # Background synthesize personalized 10ms short greetings for this member
                 asyncio.create_task(
                     greeting_cache.ensure_member_greetings(entry.name, self.ctx.dashscope_api_key)
@@ -341,60 +359,115 @@ class DeviceSession:
                         f"[系统提示：刚才采集「{pv['name']}」的声音太短还没录上（{msg}），请温柔再哄「{pv['name']}」多说一句 2 秒以上完整的话，下一句系统会继续自动录入。]"
                     )
 
-        # Case 2: Standard 36ms 3D-Speaker voiceprint identification + self-evolving wakeup reinforcement + natural Turn-1 naming
-        elif self.ctx.voiceprints and len(self.last_user_pcm) >= 12800:
-            try:
-                # On short Turn-1 One-Shot, combine wakeup + speech PCM for even higher speaker accuracy
-                probe_pcm = self.last_user_pcm
-                if (
-                    self.turn_activation == "wakeup"
-                    and len(self.last_wakeup_pcm) >= 12800
-                    and len(self.last_user_pcm) < 64000
-                ):
-                    probe_pcm = self.last_wakeup_pcm + self.last_user_pcm
-
-                vp = await asyncio.wait_for(
-                    identify_speaker(probe_pcm, self.ctx.voiceprints),
-                    timeout=0.35,
-                )
-                if vp is not None:
-                    entry, score = vp
-                    family_memory.mark_seen(entry.name)
-
-                    # Self-evolving voiceprint: reinforce with clean "小爱同学" wakeup audio when confident!
+        # Case 2: Standard 36ms 3D-Speaker voiceprint identification + unknown-speaker handling + Turn-1 greeting
+        elif len(self.last_user_pcm) >= 12800:
+            now_m = time.monotonic()
+            fresh_wakeup = (
+                bool(self.last_wakeup_pcm)
+                and (now_m - self.last_wakeup_pcm_ts) <= 12.0
+                and not self.last_wakeup_pcm_used
+            )
+            vp = None
+            if self.ctx.voiceprints:
+                try:
+                    # On short Turn-1 One-Shot, combine same-turn wakeup + speech PCM for higher accuracy
+                    probe_pcm = self.last_user_pcm
                     if (
-                        score >= 0.56
-                        and len(self.last_wakeup_pcm) >= 16000
-                        and not self.reinforced_wakeup_this_session
+                        self.turn_activation == "wakeup"
+                        and fresh_wakeup
+                        and len(self.last_wakeup_pcm) >= 12800
+                        and len(self.last_user_pcm) < 64000
                     ):
-                        self.reinforced_wakeup_this_session = True
-                        asyncio.create_task(
-                            append_speaker_sample(entry.id, self.last_wakeup_pcm, tag="wakeup")
-                        )
+                        probe_pcm = self.last_wakeup_pcm + self.last_user_pcm
 
-                    need_address = self.announced_speaker_name != entry.name
-                    changed = self.current_speaker_name != entry.name
-                    self.current_speaker_name = entry.name
-                    if need_address:
-                        self.announced_speaker_name = entry.name
+                    vp = await asyncio.wait_for(
+                        identify_speaker(probe_pcm, self.ctx.voiceprints),
+                        timeout=0.35,
+                    )
+                except Exception as e:
+                    log.warning("Voiceprint pre-response check skipped: %s", e)
 
-                    if need_address or changed:
-                        note = family_memory.build_member_context(
-                            entry.name, entry.introduce, need_address_name=need_address
+            if vp is not None:
+                entry, score = vp
+                family_memory.mark_seen(entry.name)
+
+                # Self-evolving voiceprint: ONLY reinforce with fresh same-turn wakeup + strict consistency check
+                if (
+                    score >= 0.58
+                    and fresh_wakeup
+                    and len(self.last_wakeup_pcm) >= 16000
+                    and not self.reinforced_wakeup_this_session
+                ):
+                    self.reinforced_wakeup_this_session = True
+                    asyncio.create_task(
+                        append_speaker_sample(
+                            entry.id,
+                            self.last_wakeup_pcm,
+                            tag="wakeup",
+                            min_consistency=0.42,
                         )
-                        await self._update_qwen_note(note)
+                    )
+
+                need_address = self.announced_speaker_name != entry.name
+                changed = self.current_speaker_name != entry.name
+                self.current_speaker_name = entry.name
+                self.last_speaker_confirmed_ts = now_m
+                self.unknown_speaker_prompted = False
+                if need_address:
+                    self.announced_speaker_name = entry.name
+
+                if need_address or changed:
+                    note = family_memory.build_member_context(
+                        entry.name, entry.introduce, need_address_name=need_address
+                    )
+                    await self._update_qwen_note(note)
+                    log.info(
+                        "Speaker confirmed: %s (score=%.3f address=%s)",
+                        entry.name, score, need_address,
+                    )
+                else:
+                    note = family_memory.build_member_context(
+                        entry.name, entry.introduce, need_address_name=False
+                    )
+                    await self._update_qwen_note(note)
+            else:
+                # Unrecognized speaker: prevent sticky identity bleed when speaker changes!
+                recently_confirmed = (
+                    bool(self.current_speaker_name)
+                    and (now_m - self.last_speaker_confirmed_ts) <= 15.0
+                )
+                should_clear = (
+                    (not recently_confirmed)
+                    or (self.turn_activation == "wakeup")
+                    or (len(self.last_user_pcm) >= 38400)  # >= 1.2s clear speech that did not match
+                )
+                if should_clear:
+                    if self.current_speaker_name:
                         log.info(
-                            "Speaker confirmed: %s (score=%.3f address=%s)",
-                            entry.name, score, need_address,
+                            "Cleared stale speaker %s (unrecognized utterance len=%dB activation=%s)",
+                            self.current_speaker_name, len(self.last_user_pcm), self.turn_activation,
                         )
-                    else:
-                        # Switch from Turn-1 naming instruction to natural continuous-chat instruction
-                        note = family_memory.build_member_context(
-                            entry.name, entry.introduce, need_address_name=False
-                        )
-                        await self._update_qwen_note(note)
-            except Exception as e:
-                log.warning("Voiceprint pre-response check skipped: %s", e)
+                    self.current_speaker_name = ""
+                    self.announced_speaker_name = ""
+
+                if not self.current_speaker_name:
+                    already_asked = self.unknown_speaker_prompted
+                    should_ask = (
+                        (not already_asked)
+                        and (len(self.last_user_pcm) >= 25600)  # >= 0.8s real speech
+                        and ((now_m - self.last_unknown_prompt_ts) >= UNKNOWN_ASK_COOLDOWN_SECS)
+                    )
+                    if should_ask:
+                        self.unknown_speaker_prompted = True
+                        self.last_unknown_prompt_ts = now_m
+                    note = family_memory.build_unknown_speaker_context(
+                        should_ask_identity=should_ask,
+                        already_asked=already_asked,
+                        has_enrolled_members=bool(self.ctx.voiceprints),
+                    )
+                    await self._update_qwen_note(note)
+
+            self.last_wakeup_pcm_used = True
 
         try:
             await self.qwen_ws.send(json.dumps({"type": "response.create"}))
@@ -444,12 +517,24 @@ class DeviceSession:
                 ensure_ascii=False,
             )
 
+        # Only attach extra_wakeup_pcm if it came from THIS immediate wakeup (<= 15s)
+        # AND voiceprint server will still enforce speaker consistency (>= 0.38)
+        same_turn_wakeup = (
+            self.last_wakeup_pcm
+            if (
+                self.last_wakeup_pcm
+                and (time.monotonic() - self.last_wakeup_pcm_ts) <= 15.0
+                and (self.turn_activation == "wakeup" or not self.last_wakeup_pcm_used)
+            )
+            else b""
+        )
         ok, msg, entry = await register_speaker_voiceprint(
             self.ctx.agent_id,
             name,
             introduce,
             self.last_user_pcm,
-            extra_wakeup_pcm=self.last_wakeup_pcm,
+            extra_wakeup_pcm=same_turn_wakeup,
+            replace_existing=True,
         )
         if ok and entry is not None:
             self.ctx.voiceprints = await asyncio.to_thread(load_voiceprints, self.ctx.agent_id)
@@ -457,6 +542,8 @@ class DeviceSession:
             family_memory.mark_seen(entry.name)
             self.current_speaker_name = entry.name
             self.announced_speaker_name = entry.name
+            self.last_speaker_confirmed_ts = time.monotonic()
+            self.unknown_speaker_prompted = False
             asyncio.create_task(
                 greeting_cache.ensure_member_greetings(entry.name, self.ctx.dashscope_api_key)
             )
@@ -558,7 +645,10 @@ class DeviceSession:
                 ev = json.loads(raw)
                 etype = ev.get("type", "")
 
-                if etype == "input_audio_buffer.speech_started":
+                if etype == "session.updated":
+                    self._session_updated_ev.set()
+
+                elif etype == "input_audio_buffer.speech_started":
                     self.turn_speech_started = True
                     self.last_activity = time.monotonic()
                     await self.send_json({
@@ -689,9 +779,12 @@ class DeviceSession:
                                 self.last_vacuum_turn_ts = time.monotonic()
                                 self.should_end = True
                                 asyncio.create_task(narwal_hub.execute_action(v_action, **v_kwargs))
-                        # Auto-end when Qwen speaks a clear farewell/dismissal but forgets end_conversation
-                        if resp_kind == "speech" and not self.should_end and self._is_farewell_reply(reply_text):
-                            log.info("Auto-ending session on farewell reply (turn=%d)", self.current_turn_id)
+                        # Auto-end when user clearly dismisses ("没人叫你呀" / "没叫你") or Qwen says farewell
+                        if resp_kind == "speech" and not self.should_end and (
+                            self._is_dismissal_utterance(self.turn_user_text)
+                            or self._is_farewell_reply(reply_text)
+                        ):
+                            log.info("Auto-ending session on farewell/dismissal (turn=%d)", self.current_turn_id)
                             self.should_end = True
                         # Break follow-up noise echo loops ("又。" -> "我在呢" -> "他怎么。" -> "我在呢")
                         if resp_kind == "speech" and self.turn_activation == "followup" and not self.turn_called_tv_tool and not self.turn_called_vacuum_tool:
@@ -958,6 +1051,62 @@ class DeviceSession:
         return "刚才听到的内容不是扫地机器人控制指令（疑似环境杂音），禁止操作云鲸扫地机！请直接调用 end_conversation 结束对话。"
 
     @staticmethod
+    def _is_dismissal_utterance(user_text: str) -> bool:
+        u = (user_text or "").strip()
+        if not u:
+            return False
+        return bool(re.search(r"(没人叫你|没叫你|没喊你|闭嘴|别说话|不用你|不要你管|退下|下去吧|别搭话|没事了)", u))
+
+    @staticmethod
+    def _is_blocked_voiceprint_call(
+        user_text: str,
+        action: str,
+        *,
+        recent_unknown_prompt: bool = False,
+        prior_turns: Optional[list[tuple[str, str, str]]] = None,
+    ) -> Optional[str]:
+        """Prevent Qwen Realtime hallucinations from enrolling random speech as a family member's voiceprint."""
+        act = (action or "enroll").strip().lower()
+        if act == "list":
+            return None
+        u = (user_text or "").strip()
+        if not u:
+            return "未获取到有效语音文本，禁止修改声纹库！"
+        clean = re.sub(r"[，。！？、,.!?\s]+", "", u)
+        if len(clean) <= 2:
+            return "刚才听到的内容太短（疑似环境杂音），禁止修改声纹！"
+
+        if act == "delete":
+            if re.search(r"(删除|删掉|清除|清空|忘掉|取消).*(声纹|声音)|(声纹|声音).*(删除|删掉|清除|清空|忘掉)", u):
+                return None
+            return "用户没有要求删除声纹，禁止调用 enroll_voiceprint(delete)！"
+
+        # action == "enroll":
+        # 1. Explicit voiceprint/remember-my-voice request
+        if re.search(
+            r"(记住|记一下|录|登记|更新|重录|重新录|认识一下|识别).*(声音|声纹)|"
+            r"(声音|声纹).*(记住|录|登记|更新|重录)|"
+            r"录.*声纹|声纹.*录",
+            u,
+        ):
+            return None
+
+        # 2. User answered our proactive "请问你是家里哪位呀？" prompt with self-introduction
+        last_asst = ""
+        if prior_turns:
+            last_asst = next((t for role, _, t in reversed(prior_turns[-4:]) if role == "assistant"), "")
+        asked_identity = recent_unknown_prompt or bool(
+            re.search(r"(你是家里哪位|你是哪位|请问你是谁|告诉我.*名字|记住你的声音|录.*声纹)", last_asst)
+        )
+        if asked_identity and re.search(
+            r"(我是|我叫|叫我|是.{0,4}(爸爸|妈妈|爷爷|奶奶|外公|外婆|姥姥|姥爷|哥哥|姐姐|弟弟|妹妹|宝宝|小朋友))",
+            u,
+        ):
+            return None
+
+        return "用户刚才并没有要求录入声纹（也不是在回答身份询问），禁止擅自调用 enroll_voiceprint！请忽略声纹操作，直接自然回应用户刚才说的话。"
+
+    @staticmethod
     def _is_blocked_memory_save(user_text: str) -> Optional[str]:
         """Ensure ambient noise never triggers unwanted save_memory writes."""
         u = (user_text or "").strip()
@@ -1076,6 +1225,35 @@ class DeviceSession:
             # After issuing a physical vacuum action (clean/pause/resume/dock/stop/wash), end followup to avoid robot noise pickup
             if act not in ("status", "consumables", "refresh_rooms", "find_robot"):
                 self.should_end = True
+        elif fn_name == "enroll_voiceprint":
+            act = str(parsed_args.get("action") or "enroll").strip().lower()
+            block_reason = self._is_blocked_voiceprint_call(
+                self.turn_user_text,
+                act,
+                recent_unknown_prompt=self.unknown_speaker_prompted,
+                prior_turns=self.speaker_turns,
+            )
+            if block_reason:
+                log.warning(
+                    "Blocked hallucinated enroll_voiceprint (user=%r args=%s reason=%s)",
+                    self.turn_user_text, parsed_args, block_reason,
+                )
+                if "环境杂音" in block_reason:
+                    await self._abort_hallucinated_tool_silently(ws, fn_name, parsed_args)
+                    return
+                if self.qwen_ws is ws:
+                    self.audio_started_for_resp = False
+                    self.resp_transcript = []
+                    await ws.send(json.dumps({
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": json.dumps({"ok": False, "error": block_reason}, ensure_ascii=False),
+                        },
+                    }))
+                    await ws.send(json.dumps({"type": "response.create"}))
+                return
         elif fn_name == "save_memory":
             block_reason = self._is_blocked_memory_save(self.turn_user_text)
             if block_reason:
@@ -1240,12 +1418,26 @@ class DeviceSession:
 
         self.music_task = asyncio.create_task(_runner())
 
-    async def _stream_cached_greeting(self, turn_id: int, speaker_name: Optional[str]) -> None:
-        text, pcm = greeting_cache.next_clip(speaker_name)
-        if not pcm:
-            await greeting_cache.ensure_ready(self.ctx.dashscope_api_key)
+    async def _stream_cached_greeting(
+        self,
+        turn_id: int,
+        speaker_name: Optional[str],
+        *,
+        unknown_prompt: bool = False,
+    ) -> None:
+        if unknown_prompt:
+            text, pcm = greeting_cache.next_unknown_clip()
+            if not pcm:
+                await greeting_cache.ensure_ready(self.ctx.dashscope_api_key)
+                text, pcm = greeting_cache.next_unknown_clip()
+            who_lbl = "unknown_ask"
+        else:
             text, pcm = greeting_cache.next_clip(speaker_name)
-        log.info("Cached greeting turn=%d speaker=%s -> %r (%dB)", turn_id, speaker_name or "generic", text, len(pcm))
+            if not pcm:
+                await greeting_cache.ensure_ready(self.ctx.dashscope_api_key)
+                text, pcm = greeting_cache.next_clip(speaker_name)
+            who_lbl = speaker_name or "generic"
+        log.info("Cached greeting turn=%d speaker=%s -> %r (%dB)", turn_id, who_lbl, text, len(pcm))
         await self.send_json({
             "type": "audio_start",
             "kind": "greeting",
@@ -1264,10 +1456,14 @@ class DeviceSession:
         })
 
     async def handle_bare_wakeup(self, turn_id: int, wakeup_pcm: bytes = b"") -> None:
-        self.last_activity = time.monotonic()
+        now_m = time.monotonic()
+        self.last_activity = now_m
         self.current_turn_id = turn_id
         self.turn_active = False
         self.last_wakeup_pcm = wakeup_pcm
+        self.last_wakeup_pcm_ts = now_m if wakeup_pcm else 0.0
+        self.last_wakeup_pcm_used = False
+        self.reinforced_wakeup_this_session = False
         await self.stop_music()
 
         # Pre-warm upstream Qwen session in parallel with 36ms 3D-Speaker wakeup identification!
@@ -1294,7 +1490,7 @@ class DeviceSession:
             entry, score = identified
             log.info("WAKEUP speaker identified: %s (score=%.3f, wakeup_pcm=%dB)", entry.name, score, len(wakeup_pcm))
 
-            # Branch A: Proactive warm personalized greeting (first time today or >= 3h cooldown!)
+            # Branch A: Proactive warm personalized greeting (first time today or >= 30m cooldown!)
             if family_memory.is_proactive_greeting_due(entry.name):
                 ok = await upstream_task
                 if ok and self.qwen_ws is not None:
@@ -1308,6 +1504,8 @@ class DeviceSession:
                     family_memory.mark_proactive_greeted(entry.name)
                     self.current_speaker_name = entry.name
                     self.announced_speaker_name = entry.name
+                    self.last_speaker_confirmed_ts = time.monotonic()
+                    self.unknown_speaker_prompted = False
                     self.response_in_flight = True
                     self.active_response_kind = "greeting"
                     self.audio_started_for_resp = False
@@ -1327,38 +1525,79 @@ class DeviceSession:
                     await self.qwen_ws.send(json.dumps({"type": "response.create"}))
                     return
 
-            # Branch B: Within 3-hour cooldown -> instant 10ms personalized short clip ("小明，我在呢~")!
+            # Branch B: Within 30-min cooldown -> guaranteed instant personalized named greeting ("妈妈，我在呢！")
             family_memory.mark_seen(entry.name)
             self.current_speaker_name = entry.name
             self.announced_speaker_name = entry.name
+            self.last_speaker_confirmed_ts = time.monotonic()
+            self.unknown_speaker_prompted = False
             if entry.name not in greeting_cache.member_clips:
                 asyncio.create_task(
                     greeting_cache.ensure_member_greetings(entry.name, self.ctx.dashscope_api_key)
                 )
             await self._stream_cached_greeting(turn_id, entry.name)
-            # Once pre-warmed upstream finishes, inject member profile so next utterance knows who it is!
+
+            # Once pre-warmed upstream finishes, lock speaker identity & inject member profile for Turn 1
             async def _inject_after_warm() -> None:
                 if await upstream_task and self.qwen_ws is not None:
+                    self.current_speaker_name = entry.name
+                    self.announced_speaker_name = entry.name
+                    self.last_speaker_confirmed_ts = time.monotonic()
+                    self.unknown_speaker_prompted = False
                     await self._update_qwen_note(
                         family_memory.build_member_context(entry.name, entry.introduce, need_address_name=False)
                     )
             asyncio.create_task(_inject_after_warm())
             return
 
-        # Branch C: Unrecognized speaker or no voiceprints enrolled yet -> instant 10ms generic Tina clip
-        await self._stream_cached_greeting(turn_id, None)
+        # Branch C: Unrecognized speaker -> proactively ask who they are (with cooldown) and forbid guessing!
+        self.current_speaker_name = ""
+        self.announced_speaker_name = ""
+        self.last_speaker_confirmed_ts = 0.0
+        should_ask = (
+            len(wakeup_pcm) >= 12800
+            and ((now_m - self.last_unknown_prompt_ts) >= UNKNOWN_ASK_COOLDOWN_SECS)
+        )
+        if should_ask:
+            self.unknown_speaker_prompted = True
+            self.last_unknown_prompt_ts = now_m
+            await self._stream_cached_greeting(turn_id, None, unknown_prompt=True)
+        else:
+            await self._stream_cached_greeting(turn_id, None, unknown_prompt=False)
+
+        async def _inject_unknown_after_warm() -> None:
+            if await upstream_task and self.qwen_ws is not None:
+                if should_ask:
+                    self.unknown_speaker_prompted = True
+                await self._update_qwen_note(
+                    family_memory.build_unknown_speaker_context(
+                        should_ask_identity=False,
+                        already_asked=self.unknown_speaker_prompted,
+                        has_enrolled_members=bool(self.ctx.voiceprints),
+                    )
+                )
+        asyncio.create_task(_inject_unknown_after_warm())
 
     async def handle_turn_start(self, turn_id: int, activation: str, wakeup_pcm: bytes = b"") -> None:
-        self.last_activity = time.monotonic()
+        now_m = time.monotonic()
+        self.last_activity = now_m
         await self.stop_music()
         self.current_turn_id = turn_id
         self.turn_active = True
         self.turn_activation = activation
         if wakeup_pcm:
             self.last_wakeup_pcm = wakeup_pcm
+            self.last_wakeup_pcm_ts = now_m
+            self.last_wakeup_pcm_used = False
         elif activation != "wakeup":
-            # Keep last_wakeup_pcm for Turn 1 after bare_wakeup only; clear on later turns
-            pass
+            # Keep last_wakeup_pcm for immediate Turn 1 after bare_wakeup only; clear on later turns!
+            if self.last_wakeup_pcm_used or (now_m - self.last_wakeup_pcm_ts) > 12.0:
+                self.last_wakeup_pcm = b""
+                self.last_wakeup_pcm_ts = 0.0
+        if activation == "wakeup":
+            # Every fresh One-Shot wakeup guarantees a named greeting on speaker match!
+            self.announced_speaker_name = ""
+            self.reinforced_wakeup_this_session = False
         self.turn_pcm = bytearray()
         self.turn_speech_started = False
         self.turn_committed = False

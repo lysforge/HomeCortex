@@ -113,6 +113,62 @@ class BrainGuardRegressionTests(unittest.TestCase):
         self.assertIsNotNone(DS._is_blocked_memory_save("嗯。"))
         self.assertIsNotNone(DS._is_blocked_memory_save("一会儿的话，一定。"))
 
+    def test_voiceprint_guard_blocks_hallucination_and_allows_prompted_intro(self) -> None:
+        DS = rt_server.DeviceSession
+        # Real-world Dec 9 hallucination bug: "啊，我之前烧点汤。" must NEVER enroll voiceprint!
+        self.assertIsNotNone(DS._is_blocked_voiceprint_call("啊，我之前烧点汤。", "enroll"))
+        self.assertIsNotNone(DS._is_blocked_voiceprint_call("嗯。", "enroll"))
+        self.assertIsNotNone(DS._is_blocked_voiceprint_call("今天天气怎么样", "delete"))
+
+        # Explicit requests are allowed
+        self.assertIsNone(DS._is_blocked_voiceprint_call("记住我的声音，我是宝宝妈妈。", "enroll"))
+        self.assertIsNone(DS._is_blocked_voiceprint_call("帮我重新录一下声纹", "enroll"))
+        self.assertIsNone(DS._is_blocked_voiceprint_call("把爸爸的声纹删掉", "delete"))
+        self.assertIsNone(DS._is_blocked_voiceprint_call("你记住谁的声音了", "list"))
+
+        # Self-introduction right after proactive "你是家里哪位呀？" prompt is allowed
+        self.assertIsNone(
+            DS._is_blocked_voiceprint_call("我是宝宝爸爸。", "enroll", recent_unknown_prompt=True)
+        )
+        self.assertIsNone(
+            DS._is_blocked_voiceprint_call(
+                "我是爷爷。",
+                "enroll",
+                prior_turns=[("assistant", "", "我在呢！请问你是家里哪位呀？")],
+            )
+        )
+        # Unrelated reply after prompt is still blocked
+        self.assertIsNotNone(
+            DS._is_blocked_voiceprint_call("今天上海多少度？", "enroll", recent_unknown_prompt=True)
+        )
+
+    def test_dismissal_utterance_and_unknown_speaker_prompts(self) -> None:
+        DS = rt_server.DeviceSession
+        self.assertTrue(DS._is_dismissal_utterance("没人叫你呀。"))
+        self.assertTrue(DS._is_dismissal_utterance("没叫你，没事了。"))
+        self.assertFalse(DS._is_dismissal_utterance("明天几号？"))
+
+        import tempfile
+        import memory as fm_mod
+
+        orig_file = fm_mod.MEMORY_FILE
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fm_mod.MEMORY_FILE = Path(td) / "family_memory.json"
+                store = fm_mod.FamilyMemoryStore()
+                unk_ctx = store.build_unknown_speaker_context(should_ask_identity=True, has_enrolled_members=True)
+                self.assertIn("严禁瞎猜身份", unk_ctx)
+                self.assertIn("请问你是家里哪位呀", unk_ctx)
+
+                mem_ctx = store.build_member_context("宝宝妈妈", "家里的大人", need_address_name=True)
+                self.assertIn("必须执行的打招呼规则", mem_ctx)
+                self.assertIn("宝宝妈妈", mem_ctx)
+
+                brief = store.build_proactive_greeting_brief("宝宝妈妈", "家里的大人")
+                self.assertIn("严禁把其他家庭成员喜欢的歌", brief)
+        finally:
+            fm_mod.MEMORY_FILE = orig_file
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ VOICEPRINT_BASE = VOICEPRINT_URL.rsplit("/voiceprint/", 1)[0] + "/voiceprint"
 VOICEPRINT_API_KEY = os.environ.get("VOICEPRINT_API_KEY", "").strip()
 VOICEPRINT_THRESHOLD = float(os.environ.get("VOICEPRINT_THRESHOLD", "0.42"))
 WAKEUP_VP_THRESHOLD = float(os.environ.get("WAKEUP_VP_THRESHOLD", "0.40"))
+VOICEPRINT_MIN_MARGIN = float(os.environ.get("VOICEPRINT_MIN_MARGIN", "0.06"))
 
 
 def _auth_headers() -> dict[str, str]:
@@ -57,9 +58,25 @@ async def identify_speaker(
             data = resp.json()
             sid = str(data.get("speaker_id") or "").strip()
             score = float(data.get("score") or 0.0)
+            second_sid = str(data.get("second_speaker_id") or "").strip()
+            second_score = float(data.get("second_score") or 0.0)
+            margin = float(data.get("margin") if data.get("margin") is not None else (score - second_score if second_sid else score))
             elapsed_ms = (time.monotonic() - t0) * 1000
-            log.info("voiceprint identify: sid=%s score=%.3f th=%.2f (%.0fms)", sid or "-", score, th, elapsed_ms)
+            name_map = {c.id: c.name for c in candidates}
+            top_lbl = f"{name_map.get(sid, sid[:8])}({score:.3f})" if sid else "-"
+            sec_lbl = f"{name_map.get(second_sid, second_sid[:8])}({second_score:.3f})" if second_sid else "-"
+            log.info(
+                "voiceprint identify: top=%s second=%s margin=%.3f th=%.2f (%.0fms)",
+                top_lbl, sec_lbl, margin, th, elapsed_ms,
+            )
             if sid and score >= th:
+                # Ambiguity guard: when >= 2 candidates exist and score is moderate, require clear margin
+                if second_sid and score < 0.62 and margin < VOICEPRINT_MIN_MARGIN:
+                    log.info(
+                        "voiceprint identify ambiguous (top=%s second=%s margin=%.3f < %.2f), treating as unknown",
+                        top_lbl, sec_lbl, margin, VOICEPRINT_MIN_MARGIN,
+                    )
+                    return None
                 for c in candidates:
                     if c.id == sid:
                         return (c, score)
@@ -69,8 +86,13 @@ async def identify_speaker(
         return None
 
 
-async def append_speaker_sample(speaker_id: str, pcm16_16k: bytes, tag: str = "wakeup") -> bool:
-    """Self-evolving multi-sample reinforcement (e.g. attach clean '小爱同学' wakeup sample)."""
+async def append_speaker_sample(
+    speaker_id: str,
+    pcm16_16k: bytes,
+    tag: str = "wakeup",
+    min_consistency: float = 0.38,
+) -> bool:
+    """Self-evolving multi-sample reinforcement with server-side speaker consistency guard."""
     if not speaker_id or len(pcm16_16k) < 16000:
         return False
     wav_bytes = pcm16_to_wav(pcm16_16k[: 16000 * 2 * 4], sample_rate=16000)
@@ -79,10 +101,22 @@ async def append_speaker_sample(speaker_id: str, pcm16_16k: bytes, tag: str = "w
             resp = await client.post(
                 f"{VOICEPRINT_BASE}/register",
                 headers=_auth_headers(),
-                data={"speaker_id": speaker_id, "append": "true", "tag": tag},
+                data={
+                    "speaker_id": speaker_id,
+                    "append": "true",
+                    "tag": tag,
+                    "min_consistency": f"{min_consistency:.2f}",
+                },
                 files={"file": ("sample.wav", wav_bytes, "audio/wav")},
             )
             if resp.status_code == 200:
+                body = resp.json()
+                if body.get("rejected") or not body.get("success", True):
+                    log.info(
+                        "Skipped mismatched voiceprint sample for %s tag=%s: %s",
+                        speaker_id[:8], tag, body.get("msg") or resp.text.strip(),
+                    )
+                    return False
                 log.info("Reinforced voiceprint %s with tag=%s (%s)", speaker_id[:8], tag, resp.text.strip())
                 return True
     except Exception as e:
@@ -96,8 +130,9 @@ async def register_speaker_voiceprint(
     introduce: str,
     pcm16_16k: bytes,
     extra_wakeup_pcm: bytes = b"",
+    replace_existing: bool = True,
 ) -> tuple[bool, str, Optional[VoiceprintEntry]]:
-    """Register speaker in 3D-Speaker ONNX + MySQL ai_agent_voice_print (synced with Web Console)."""
+    """Register speaker in 3D-Speaker ONNX + SQLite hc_voiceprints (clean slate by default)."""
     name = (speaker_name or "").strip()
     if not name:
         return False, "缺少说话人名字", None
@@ -118,7 +153,7 @@ async def register_speaker_voiceprint(
                 headers=_auth_headers(),
                 data={
                     "speaker_id": speaker_id,
-                    "append": "true" if existing_id else "false",
+                    "append": "false" if (replace_existing or not existing_id) else "true",
                     "tag": "enroll",
                 },
                 files={"file": ("enroll.wav", wav_bytes, "audio/wav")},
@@ -127,13 +162,16 @@ async def register_speaker_voiceprint(
                 detail = resp.text[:200]
                 log.warning("voiceprint register HTTP %d: %s", resp.status_code, detail)
                 return False, f"声纹提取失败：{detail}", None
+            body = resp.json()
+            if body.get("rejected") or not body.get("success", True):
+                return False, str(body.get("msg") or "声纹样本校验未通过"), None
     except Exception as e:
         log.warning("voiceprint register error: %s", e)
         return False, f"声纹服务异常：{e}", None
 
-    # If we also have their clean wakeup audio from this turn, attach it immediately!
+    # Only attach same-turn wakeup audio if voiceprint server confirms speaker consistency (>= 0.38)
     if extra_wakeup_pcm and len(extra_wakeup_pcm) >= 16000:
-        await append_speaker_sample(speaker_id, extra_wakeup_pcm, tag="wakeup")
+        await append_speaker_sample(speaker_id, extra_wakeup_pcm, tag="wakeup", min_consistency=0.38)
 
     try:
         entry = await asyncio.to_thread(

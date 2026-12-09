@@ -15,7 +15,7 @@ from memory_store import long_term_memory
 log = logging.getLogger("realtime.memory")
 
 MEMORY_FILE = Path(os.environ.get("FAMILY_MEMORY_PATH", "/data/family_memory.json"))
-PROACTIVE_COOLDOWN_SECS = int(os.environ.get("PROACTIVE_COOLDOWN_SECS", str(3 * 3600)))
+PROACTIVE_COOLDOWN_SECS = int(os.environ.get("PROACTIVE_COOLDOWN_SECS", str(30 * 60)))
 BEDTIME_HOUR = int(os.environ.get("BEDTIME_HOUR", "21"))
 
 
@@ -167,7 +167,10 @@ class FamilyMemoryStore:
 
         if need_address_name:
             lines.append(
-                f"- [自然称呼规则] 这是本次对话首次认出「{name}」（或刚刚换人说话），请在这次回复的开头自然亲切地先叫一声「{name}」，"
+                f"- [必须执行的打招呼规则] 本次已通过 3D-Speaker 声纹确认当前说话人是「{name}」（首次认出或刚换人说话）。"
+                f"你这一次回复的开头第一句话必须先亲切自然地叫一声「{name}」主动打招呼"
+                f"（例如「{name}，在呢！……」「{name}好呀！……」「{name}，怎么啦？……」），然后再回应对方刚才说的话！"
+                f"严禁只回光秃秃的「我在呢」不叫名字！"
                 + ("用温柔耐心活泼的哄娃语气回应。" if is_kid else "用干脆温暖像老朋友的语气回应。")
             )
         else:
@@ -176,6 +179,38 @@ class FamilyMemoryStore:
             )
         if is_bedtime:
             lines.append("- [睡前轻柔模式] 现在已经过了 21:00，和小朋友说话请放轻放慢节奏，优先引导柔和的睡前故事，不要推荐太兴奋的歌。")
+        return "\n".join(lines)
+
+    def build_unknown_speaker_context(
+        self,
+        *,
+        should_ask_identity: bool = False,
+        already_asked: bool = False,
+        has_enrolled_members: bool = True,
+    ) -> str:
+        lines = [
+            "[当前说话人声纹未识别 — 严禁瞎猜身份]",
+            "- 3D-Speaker 声纹系统本次未能匹配到已录入的家庭成员（可能是尚未录入声纹的家人，或声音较远/环境嘈杂）。",
+            "- 铁律：绝对禁止根据家庭共享记忆去瞎猜对方是爸爸、妈妈或孩子！绝不能在没认出声纹时说「你是XX呀，我认得你」。",
+            "- 如果对方问「我是谁」「你认识我吗」，必须诚实亲切地回答还没记住对方的声音，请问对方是家里哪位，并说明报上名字就能立刻记住声纹。",
+        ]
+        if already_asked:
+            lines.append(
+                "- [已询问身份上下文] 刚刚已经主动问过对方「你是家里哪位呀？」。如果对方现在回答「我是XX / 叫我XX」，"
+                "请立刻调用 enroll_voiceprint(action=\"enroll\", speaker_name=\"XX\", use_next_turn=false) 记住对方声纹并开心打招呼；"
+                "如果对方没有自我介绍而是直接下达其他指令，先正常办好事情即可。"
+            )
+        elif should_ask_identity:
+            hint_tail = (
+                "如果刚才用户是在正常跟你说话（不是无意义环境杂音），请先自然回应用户的问题或请求，"
+                "然后在回复末尾顺口亲切地补一句轻快的询问，例如「对了，你的声音我好像还没记住呢，请问你是家里哪位呀？告诉我名字我就能记住你啦！」。"
+            )
+            if not has_enrolled_members:
+                hint_tail = (
+                    "目前家里还没有人录过声纹。如果刚才用户是在正常跟你说话（不是环境杂音），请先自然回应用户，"
+                    "然后在回复末尾顺口亲切地问一句「对了，我还不知道你是家里哪位呢，告诉我你的名字我就可以记住你的声音啦！」。"
+                )
+            lines.append(f"- [主动询问身份规则] {hint_tail}")
         return "\n".join(lines)
 
     def build_proactive_greeting_brief(self, name: str, introduce: str = "", weather_hint: str = "") -> str:
@@ -221,17 +256,25 @@ class FamilyMemoryStore:
         if weather_hint:
             hints.append(f"今日上海天气提醒：{weather_hint}")
 
-        bedtime_rule = (
-            "现在是睡前轻柔时段，语气温柔放慢，建议听个轻松的睡前故事，不要推荐太嗨的赛车歌。"
-            if (is_kid and (hour >= BEDTIME_HOUR or hour < 6))
-            else "挑 1~2 个最自然相关的贴心提议（比如听他爱听的歌/故事，或者顺口提一下学英语/复习上次的单词），像家人一样轻松自然，不要像客服列清单！"
-        )
+        has_personal_prefs = bool(m.get("recent_songs") or m.get("likes") or learning.get("review_next"))
+        if is_kid and (hour >= BEDTIME_HOUR or hour < 6):
+            bedtime_rule = "现在是睡前轻柔时段，语气温柔放慢，建议听个轻松的睡前故事，不要推荐太嗨的赛车歌。"
+        elif has_personal_prefs:
+            bedtime_rule = (
+                f"仅结合上面「{name}」本人的参考档案，挑 1 个最自然贴心的提议（比如听对方爱听的歌/故事），"
+                f"像家人一样轻松自然，绝不要把其他家庭成员的喜好安到「{name}」头上！"
+            )
+        else:
+            bedtime_rule = (
+                f"「{name}」目前还没有记录个人偏好，请结合当前时段（{period}）温暖自然地问候一句并询问有什么可以帮忙，"
+                f"严禁把其他家庭成员喜欢的歌或动画安到「{name}」头上！"
+            )
 
         return (
             f"「{name}」刚刚喊了你一声「小爱同学」（{gap_desc}，现在是{period}）。"
-            f"参考档案：{'；'.join(hints) if hints else '无特殊历史'}。"
-            f"请你立刻开口主动跟「{name}」打个暖心招呼：先叫一声「{name}」，"
-            f"{bedtime_rule} 总长度控制在 1~2 句短话（25~45字以内），自然生动，说完等对方回应。"
+            f"「{name}」本人参考档案：{'；'.join(hints) if hints else '暂无个人历史偏好'}。"
+            f"请你立刻开口主动跟「{name}」打个暖心招呼：开头必须先叫一声「{name}」，"
+            f"{bedtime_rule} 总长度控制在 1~2 句短话（20~40字以内），自然生动，说完等对方回应。"
         )
 
     async def update_after_session(

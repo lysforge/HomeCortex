@@ -22,6 +22,11 @@ GENERIC_GREETINGS = [
     "怎么啦？",
 ]
 
+UNKNOWN_SPEAKER_GREETINGS = [
+    "我在呢！请问你是家里哪位呀？",
+    "我在听呢！对了，你是家里哪位呀？",
+]
+
 
 def _member_phrases(speaker_name: str) -> list[str]:
     clean = speaker_name.strip()
@@ -35,6 +40,7 @@ class GreetingCache:
     def __init__(self, voice: str):
         self.voice = voice
         self.clips: list[tuple[str, bytes]] = []
+        self.unknown_clips: list[tuple[str, bytes]] = []
         self.member_clips: dict[str, list[tuple[str, bytes]]] = {}
         self._last_idx: dict[str, int] = {}
 
@@ -43,6 +49,9 @@ class GreetingCache:
 
     def _generic_path(self, idx: int) -> Path:
         return GREETING_DIR / f"greeting_{self._safe_voice()}_{idx}.pcm"
+
+    def _unknown_path(self, idx: int) -> Path:
+        return GREETING_DIR / f"unknown_{self._safe_voice()}_{idx}.pcm"
 
     def _member_key(self, speaker_name: str) -> str:
         return hashlib.md5(speaker_name.strip().encode("utf-8")).hexdigest()[:12]
@@ -128,6 +137,21 @@ class GreetingCache:
         self.clips = loaded
         log.info("Generic greetings ready: %d clips (voice=%s)", len(self.clips), self.voice)
 
+        unk_loaded: list[tuple[str, bytes]] = []
+        unk_missing: list[tuple[Path, str]] = []
+        for idx, text in enumerate(UNKNOWN_SPEAKER_GREETINGS):
+            p = self._unknown_path(idx)
+            if p.exists() and p.stat().st_size > 4000:
+                unk_loaded.append((text, p.read_bytes()))
+            else:
+                unk_missing.append((p, text))
+        if unk_missing:
+            synth = await self._synthesize_batch(api_key, unk_missing)
+            for _, text, pcm in synth:
+                unk_loaded.append((text, pcm))
+        self.unknown_clips = unk_loaded
+        log.info("Unknown-speaker greetings ready: %d clips (voice=%s)", len(self.unknown_clips), self.voice)
+
         for name in (member_names or []):
             if name and name.strip():
                 await self.ensure_member_greetings(name.strip(), api_key)
@@ -192,4 +216,25 @@ class GreetingCache:
         choices = [i for i in range(len(pool)) if i != last]
         idx = random.choice(choices)
         self._last_idx[key] = idx
+        return pool[idx]
+
+    def next_unknown_clip(self) -> tuple[str, bytes]:
+        pool = self.unknown_clips
+        if not pool:
+            loaded = []
+            for idx, text in enumerate(UNKNOWN_SPEAKER_GREETINGS):
+                p = self._unknown_path(idx)
+                if p.exists() and p.stat().st_size > 4000:
+                    loaded.append((text, p.read_bytes()))
+            if loaded:
+                self.unknown_clips = loaded
+                pool = loaded
+        if not pool:
+            return self.next_clip(None)
+        if len(pool) == 1:
+            return pool[0]
+        last = self._last_idx.get("_unknown", -1)
+        choices = [i for i in range(len(pool)) if i != last]
+        idx = random.choice(choices)
+        self._last_idx["_unknown"] = idx
         return pool[idx]
