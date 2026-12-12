@@ -4,8 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -43,6 +47,8 @@ class CloudAgentService : Service() {
     private var dlnaServer: DlnaRendererServer? = null
     private var webServer: WebConsoleServer? = null
 
+    private val wsLock = Any()
+
     @Volatile
     private var activeWs: WebSocket? = null
 
@@ -50,11 +56,15 @@ class CloudAgentService : Service() {
     private var reconnectDelayMs = 2000L
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var systemReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
         startForegroundCompat()
         acquirePartialWakeLock()
+        acquireWifiLock()
+        registerSystemReceivers()
 
         dlnaServer = DlnaRendererServer(
             context = this,
@@ -115,13 +125,21 @@ class CloudAgentService : Service() {
         scope.launch {
             while (!destroyed.get()) {
                 delay(20_000)
-                val ws = activeWs
+                val ws = synchronized(wsLock) { activeWs }
                 if (ws != null && HomeCortexApp.instance.cloudConnected) {
                     val ping = JSONObject().apply {
                         put("type", "ping")
                         put("state", HomeCortexApp.instance.playbackState.toJson())
                     }
-                    ws.send(ping.toString())
+                    val ok = try {
+                        ws.send(ping.toString())
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!ok) {
+                        Log.w("CloudAgent", "Ping send failed; forcing cloud reconnect")
+                        reconnectCloudNow()
+                    }
                 }
             }
         }
@@ -140,7 +158,15 @@ class CloudAgentService : Service() {
         destroyed.set(true)
         instance = null
         try {
-            activeWs?.close(1000, "service_stop")
+            systemReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Exception) {
+        }
+        systemReceiver = null
+        try {
+            synchronized(wsLock) {
+                activeWs?.close(1000, "service_stop")
+                activeWs = null
+            }
         } catch (_: Exception) {
         }
         try {
@@ -149,6 +175,10 @@ class CloudAgentService : Service() {
         }
         try {
             dlnaServer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            wifiLock?.takeIf { it.isHeld }?.release()
         } catch (_: Exception) {
         }
         try {
@@ -186,20 +216,100 @@ class CloudAgentService : Service() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HomeCortexTV::AgentLock").apply {
+                setReferenceCounted(false)
                 acquire()
             }
         } catch (_: Exception) {
         }
     }
 
-    fun reconnectCloudNow() {
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
         try {
-            activeWs?.cancel()
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "HomeCortexTV::WifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
         } catch (_: Exception) {
         }
-        activeWs = null
-        HomeCortexApp.instance.cloudConnected = false
-        reconnectDelayMs = 1000L
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isNetworkConnected(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val info = cm.activeNetworkInfo
+            info != null && info.isConnected
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun registerSystemReceivers() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (destroyed.get()) return
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> {
+                        Log.i("CloudAgent", "ACTION_SCREEN_ON -> verifying cloud & VOD health")
+                        scope.launch {
+                            val app = HomeCortexApp.instance
+                            if (!app.cloudConnected || synchronized(wsLock) { activeWs == null }) {
+                                reconnectCloudNow()
+                            }
+                            if (app.vodManager.getAliveSources().isEmpty()) {
+                                app.vodManager.invalidateProbe()
+                                app.vodManager.ensureProbed(force = true)
+                            }
+                        }
+                    }
+                    ConnectivityManager.CONNECTIVITY_ACTION -> {
+                        if (!isNetworkConnected()) return
+                        Log.i("CloudAgent", "Network connected -> verifying cloud & source pools")
+                        scope.launch {
+                            val app = HomeCortexApp.instance
+                            if (!app.cloudConnected || synchronized(wsLock) { activeWs == null }) {
+                                reconnectCloudNow()
+                            }
+                            if (app.vodManager.getAliveSources().isEmpty()) {
+                                app.vodManager.invalidateProbe()
+                                app.vodManager.ensureProbed(force = true)
+                            }
+                            if (app.liveManager.channels.isEmpty()) {
+                                app.liveManager.refresh()
+                                PlayerBus.updateState { it }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(ConnectivityManager.CONNECTIVITY_ACTION)
+        }
+        try {
+            registerReceiver(receiver, filter)
+            systemReceiver = receiver
+        } catch (e: Exception) {
+            Log.w("CloudAgent", "registerSystemReceivers failed: ${e.message}")
+        }
+    }
+
+    fun reconnectCloudNow() {
+        val prev = synchronized(wsLock) {
+            val old = activeWs
+            activeWs = null
+            HomeCortexApp.instance.cloudConnected = false
+            reconnectDelayMs = 1500L
+            old
+        }
+        try {
+            prev?.cancel()
+        } catch (_: Exception) {
+        }
         openCloudWebSocket()
     }
 
@@ -213,7 +323,8 @@ class CloudAgentService : Service() {
                 delay(5000)
                 continue
             }
-            if (activeWs == null) {
+            val needConnect = synchronized(wsLock) { activeWs == null }
+            if (needConnect) {
                 openCloudWebSocket()
             }
             delay(reconnectDelayMs)
@@ -226,11 +337,8 @@ class CloudAgentService : Service() {
         val url = cfg.cloudWssUrl.trim()
         if (url.isEmpty()) return
 
-        app.cloudStatusText = "正在连接云端大脑..."
-        app.notifyStateChanged()
-
         val safeDeviceId = cfg.deviceId.replace(Regex("[^\\x20-\\x7E]"), "").ifBlank { "we60c2-tv" }
-        val rb = try {
+        val req = try {
             Request.Builder()
                 .url(url)
                 .header("Device-Type", "tvbox")
@@ -239,6 +347,7 @@ class CloudAgentService : Service() {
                     val tok = cfg.cloudToken.replace(Regex("[^\\x20-\\x7E]"), "")
                     if (tok.isNotBlank()) header("Authorization", "Bearer $tok")
                 }
+                .build()
         } catch (e: Exception) {
             app.cloudConnected = false
             app.cloudStatusText = "云端地址格式错误：${e.message?.take(30)}"
@@ -246,67 +355,134 @@ class CloudAgentService : Service() {
             return
         }
 
-        val ws = app.httpClient.newWebSocket(rb.build(), object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                reconnectDelayMs = 2000L
-                app.cloudConnected = true
-                app.cloudStatusText = "小爱云端大脑已连接"
-                app.notifyStateChanged()
-
-                val ip = ConfigStore.getLocalIpAddress()
-                val hello = JSONObject().apply {
-                    put("type", "hello")
-                    put("role", "tvbox")
-                    put("device_id", cfg.deviceId)
-                    put("name", cfg.deviceName)
-                    put("model", Build.MODEL ?: "we60c2")
-                    put("version", "1.0.0")
-                    put("local_url", "http://$ip:${cfg.webPort}")
-                    put("state", app.playbackState.toJson())
-                }
-                webSocket.send(hello.toString())
-                Log.i("CloudAgent", "Connected to HomeCortex Brain: $url")
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                try {
-                    val msg = JSONObject(text)
-                    val type = msg.optString("type")
-                    if (type == "tv_cmd") {
-                        val reqId = msg.optString("req_id")
-                        val cmd = msg.optString("cmd")
-                        val params = msg.optJSONObject("params") ?: JSONObject()
-                        val speaker = msg.optString("speaker", "")
-                        scope.launch {
-                            val res = executeRpc(cmd, params, speaker)
-                            res.put("type", "tv_result")
-                            res.put("req_id", reqId)
-                            res.put("state", app.playbackState.toJson())
-                            webSocket.send(res.toString())
+        val prevToCancel = synchronized(wsLock) {
+            val prev = activeWs
+            app.cloudStatusText = "正在连接云端大脑..."
+            val ws = app.httpClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val isCurrent = synchronized(wsLock) {
+                        if (activeWs !== webSocket) {
+                            false
+                        } else {
+                            reconnectDelayMs = 2000L
+                            app.cloudConnected = true
+                            app.cloudStatusText = "小爱云端大脑已连接"
+                            true
                         }
                     }
-                } catch (e: Exception) {
-                    Log.w("CloudAgent", "Handle WS message error: ${e.message}")
+                    if (!isCurrent) {
+                        try {
+                            webSocket.close(1000, "superseded")
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
+                    app.notifyStateChanged()
+
+                    val ip = ConfigStore.getLocalIpAddress()
+                    val hello = JSONObject().apply {
+                        put("type", "hello")
+                        put("role", "tvbox")
+                        put("device_id", cfg.deviceId)
+                        put("name", cfg.deviceName)
+                        put("model", Build.MODEL ?: "we60c2")
+                        put("version", "2.1.0")
+                        put("local_url", "http://$ip:${cfg.webPort}")
+                        put("state", app.playbackState.toJson())
+                    }
+                    webSocket.send(hello.toString())
+                    Log.i("CloudAgent", "Connected to HomeCortex Brain: $url")
                 }
-            }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (activeWs === webSocket) activeWs = null
-                app.cloudConnected = false
-                app.cloudStatusText = "云端重连中 (${t.message?.take(36) ?: "网络异常"})"
-                app.notifyStateChanged()
-                reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(20_000L)
-                Log.w("CloudAgent", "Cloud WS failure: ${t.message}")
-            }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val isCurrent = synchronized(wsLock) { activeWs === webSocket }
+                    if (!isCurrent) return
+                    try {
+                        val msg = JSONObject(text)
+                        val type = msg.optString("type")
+                        if (type == "tv_cmd") {
+                            val reqId = msg.optString("req_id")
+                            val cmd = msg.optString("cmd")
+                            val params = msg.optJSONObject("params") ?: JSONObject()
+                            val speaker = msg.optString("speaker", "")
+                            scope.launch {
+                                val res = executeRpc(cmd, params, speaker)
+                                res.put("type", "tv_result")
+                                res.put("req_id", reqId)
+                                res.put("state", app.playbackState.toJson())
+                                webSocket.send(res.toString())
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w("CloudAgent", "Handle WS message error: ${e.message}")
+                    }
+                }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeWs === webSocket) activeWs = null
-                app.cloudConnected = false
-                app.cloudStatusText = "云端连接已断开，等待重连"
-                app.notifyStateChanged()
-            }
-        })
-        activeWs = ws
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    try {
+                        webSocket.close(1000, null)
+                    } catch (_: Exception) {
+                    }
+                    val changed = synchronized(wsLock) {
+                        if (activeWs === webSocket) {
+                            activeWs = null
+                            app.cloudConnected = false
+                            app.cloudStatusText = "云端连接正在重连..."
+                            reconnectDelayMs = 1500L
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (changed) {
+                        app.notifyStateChanged()
+                        Log.i("CloudAgent", "Cloud WS closing ($code $reason); scheduled fast reconnect")
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val changed = synchronized(wsLock) {
+                        if (activeWs === webSocket) {
+                            activeWs = null
+                            app.cloudConnected = false
+                            app.cloudStatusText = "云端重连中 (${t.message?.take(36) ?: "网络异常"})"
+                            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(15_000L)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (changed) {
+                        app.notifyStateChanged()
+                        Log.w("CloudAgent", "Cloud WS failure: ${t.message}")
+                    }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    val changed = synchronized(wsLock) {
+                        if (activeWs === webSocket) {
+                            activeWs = null
+                            app.cloudConnected = false
+                            app.cloudStatusText = "云端连接已断开，等待重连"
+                            reconnectDelayMs = 2000L
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (changed) {
+                        app.notifyStateChanged()
+                    }
+                }
+            })
+            activeWs = ws
+            prev
+        }
+        try {
+            prevToCancel?.cancel()
+        } catch (_: Exception) {
+        }
+        app.notifyStateChanged()
     }
 
     suspend fun executeRpc(cmd: String, params: JSONObject, speaker: String): JSONObject {
@@ -700,6 +876,7 @@ class CloudAgentService : Service() {
                 okJson(true, "已让电视盒子息屏待机。")
             }
             "screen_on" -> {
+                PlayerBus.wakeScreenNow(this)
                 runRootKeyEvent(224) // KEYCODE_WAKEUP
                 okJson(true, "已唤醒电视盒子。")
             }

@@ -392,9 +392,9 @@ def _load_mcp_cfg() -> dict[str, Any]:
 
 async def _call_mcp(server_name: str, tool_name: str, arguments: dict[str, Any], timeout: float = 12.0) -> str:
     cfg = _load_mcp_cfg().get(server_name)
-    if not cfg:
+    if not isinstance(cfg, dict) or not cfg.get("url"):
         return f"未配置 {server_name} 服务"
-    url = cfg["url"]
+    url = str(cfg["url"]).strip()
     transport = cfg.get("transport", "sse")
     headers = cfg.get("headers") or {}
 
@@ -415,7 +415,10 @@ async def _call_mcp(server_name: str, tool_name: str, arguments: dict[str, Any],
             txt = getattr(item, "text", None)
             if txt:
                 parts.append(txt)
-        return "\n".join(parts).strip()
+        out_txt = "\n".join(parts).strip()
+        if getattr(res, "isError", False):
+            return f"调用 {server_name}.{tool_name} 失败: {out_txt}"
+        return out_txt
 
     try:
         return await asyncio.wait_for(_run(), timeout=timeout + 2.0)
@@ -435,16 +438,20 @@ async def get_morning_weather_hint() -> str:
         return _weather_hint_cache["hint"]
 
     hint = ""
+    fetch_ok = False
     try:
         raw = await asyncio.wait_for(_call_mcp("amap-maps", "maps_weather", {"city": DEFAULT_CITY}, timeout=3.0), timeout=3.5)
         data = json.loads(raw)
         forecasts = data.get("forecasts") or []
         if forecasts:
+            fetch_ok = True
             f0 = forecasts[0]
             dayw = str(f0.get("dayweather") or "")
             nightw = str(f0.get("nightweather") or "")
-            hi = int(f0.get("daytemp") or 20)
-            lo = int(f0.get("nighttemp") or 12)
+            raw_hi = f0.get("daytemp")
+            raw_lo = f0.get("nighttemp")
+            hi = int(float(raw_hi)) if raw_hi not in (None, "") else 20
+            lo = int(float(raw_lo)) if raw_lo not in (None, "") else 12
             notes = []
             if any(k in dayw or k in nightw for k in ("雨", "雪", "雷", "冰雹")):
                 notes.append(f"今天{DEFAULT_CITY}{dayw}，出门记得带伞")
@@ -455,7 +462,8 @@ async def get_morning_weather_hint() -> str:
             hint = "，".join(notes)
     except Exception:
         hint = ""
-    _weather_hint_cache["ts"] = now_ts
+    # Only cache for full 90 min on success; on transient failure retry after 5 min
+    _weather_hint_cache["ts"] = now_ts if fetch_ok else (now_ts - 5100)
     _weather_hint_cache["hint"] = hint
     return hint
 
@@ -537,8 +545,14 @@ async def execute_tool(
             return await on_music_control(action)
         vol = args.get("volume")
         cmd: dict[str, Any] = {"type": "device_cmd", "cmd": action}
-        if vol is not None:
-            cmd["value"] = max(0, min(100, int(vol)))
+        if vol is not None and str(vol).strip() != "":
+            try:
+                num_s = re.sub(r"[^\d.\-]", "", str(vol))
+                cmd["value"] = max(5, min(100, int(float(num_s)))) if num_s else 50
+            except Exception:
+                cmd["value"] = 50
+        elif action == "set_volume":
+            return "请告诉我需要把音箱音量调到多少（5 到 100 之间）。"
         await on_device_cmd(cmd)
         if action == "stop_music":
             return "已停止音乐播放。"
@@ -578,8 +592,8 @@ async def execute_tool(
         return res[:2000]
 
     if name == "query_trains":
-        from_city = str(args.get("from_city") or DEFAULT_CITY.rstrip("市")).strip()
-        to_city = str(args.get("to_city") or "").strip()
+        from_city = str(args.get("from_city") or DEFAULT_CITY).strip().rstrip("市")
+        to_city = str(args.get("to_city") or "").strip().rstrip("市")
         date_str = str(args.get("date") or "").strip()
         if not date_str:
             date_str = datetime.datetime.now().strftime("%Y-%m-%d")
@@ -590,8 +604,10 @@ async def execute_tool(
             codes_obj = json.loads(codes_raw)
         except Exception:
             return f"无法解析城市车站编码：{codes_raw[:400]}"
-        from_code = (codes_obj.get(from_city) or {}).get("station_code")
-        to_code = (codes_obj.get(to_city) or {}).get("station_code")
+        if not isinstance(codes_obj, dict):
+            return f"无法解析城市车站编码：{codes_raw[:400]}"
+        from_code = (codes_obj.get(from_city) or {}).get("station_code") if isinstance(codes_obj.get(from_city), dict) else None
+        to_code = (codes_obj.get(to_city) or {}).get("station_code") if isinstance(codes_obj.get(to_city), dict) else None
         if not from_code or not to_code:
             return f"未查到 {from_city} 或 {to_city} 的车站编码：{codes_raw[:400]}"
         tickets = await _call_mcp(

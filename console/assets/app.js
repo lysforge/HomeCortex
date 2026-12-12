@@ -355,7 +355,7 @@ function renderHubLiveChannels() {
     return;
   }
   grid.innerHTML = list.map((c) => `
-    <button class="ch-tile" onclick='playLiveOnTv(${JSON.stringify(c.name)})'>
+    <button class="ch-tile" onclick="playLiveOnTv(${esc(JSON.stringify(c.name))})">
       <div class="ch-name">${esc(c.name)}</div>
       <div class="ch-meta">${esc(c.group)} · ${c.streams_count}线 · ${c.best_latency_ms}ms ${c.best_resolution ? "· " + esc(c.best_resolution) : ""}</div>
     </button>
@@ -518,7 +518,7 @@ async function searchTvVod() {
     <div class="vod-card">
       <div style="font-weight:600;font-size:14px">${esc(it.title)}</div>
       <div class="muted xs">${esc(it.source_name || "")} · ${esc(it.remarks || (it.episodes_count + "集"))}</div>
-      <button class="btn primary sm" style="margin-top:auto" onclick='playVodOnTv(${JSON.stringify(it.title)})'>▶ 客厅电视播放</button>
+      <button class="btn primary sm" style="margin-top:auto" onclick="playVodOnTv(${esc(JSON.stringify(it.title))})">▶ 客厅电视播放</button>
     </div>
   `).join("");
 }
@@ -633,8 +633,8 @@ async function loadLongTermMemories() {
           <div style="font-size:14px;line-height:1.5">${esc(it.content)}</div>
         </div>
         <div class="btn-row" style="flex-shrink:0">
-          <button class="btn ghost sm" onclick='togglePinLongTermMemory(${JSON.stringify(it.id)}, ${it.pinned ? "false" : "true"})'>${it.pinned ? "取消置顶" : "置顶"}</button>
-          <button class="btn danger sm" onclick='deleteLongTermMemory(${JSON.stringify(it.id)})'>删除</button>
+          <button class="btn ghost sm" onclick="togglePinLongTermMemory(${esc(JSON.stringify(it.id))}, ${it.pinned ? "false" : "true"})">${it.pinned ? "取消置顶" : "置顶"}</button>
+          <button class="btn danger sm" onclick="deleteLongTermMemory(${esc(JSON.stringify(it.id))})">删除</button>
         </div>
       </div>
     `;
@@ -701,7 +701,7 @@ function renderMemoryMembers() {
             <strong>${esc(name)}</strong>
             <span class="pill ${m.role === "child" ? "accent" : ""}" style="margin-left:6px">${m.role === "child" ? "儿童" : "成人"}</span>
           </div>
-          <button class="btn danger sm" onclick='removeMemoryMember(${JSON.stringify(name)})'>删除</button>
+          <button class="btn danger sm" onclick="removeMemoryMember(${esc(JSON.stringify(name))})">删除</button>
         </div>
         <div class="field-grid">
           <div class="field">
@@ -800,7 +800,7 @@ async function loadVoicePage() {
       <div class="vp-card">
         <div class="card-hd" style="margin-bottom:8px">
           <strong>${esc(v.source_name)}</strong>
-          <button class="btn danger sm" onclick='deleteVoiceprint(${JSON.stringify(v.id)}, ${JSON.stringify(v.source_name)})'>删除</button>
+          <button class="btn danger sm" onclick="deleteVoiceprint(${esc(JSON.stringify(v.id))}, ${esc(JSON.stringify(v.source_name))})">删除</button>
         </div>
         <div class="muted xs">${esc(v.introduce || "无简介")} · 更新于 ${fmtTime(v.updated_at)}</div>
         ${v.audio_id ? `<audio controls preload="none" src="/api/audio/${encodeURIComponent(v.audio_id)}"></audio>` : ""}
@@ -1076,7 +1076,7 @@ function renderVacuumView(cfg, liveStatus = null) {
   } else {
     roomGrid.innerHTML = rooms.map((r) => {
       const sel = state.selectedVacRooms.has(r.name);
-      return `<button class="btn ${sel ? "primary" : "ghost"} sm" onclick="toggleVacuumRoom('${esc(r.name)}')">${sel ? "✓ " : ""}${esc(r.name)}</button>`;
+      return `<button class="btn ${sel ? "primary" : "ghost"} sm" onclick="toggleVacuumRoom(${esc(JSON.stringify(r.name))})">${sel ? "✓ " : ""}${esc(r.name)}</button>`;
     }).join("");
   }
 

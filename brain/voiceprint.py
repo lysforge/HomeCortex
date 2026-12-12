@@ -18,15 +18,89 @@ from db import (
 log = logging.getLogger("realtime.voiceprint")
 
 VOICEPRINT_URL = os.environ.get("VOICEPRINT_URL", "http://xiaozhi-voiceprint:8005/voiceprint/identify")
-VOICEPRINT_BASE = VOICEPRINT_URL.rsplit("/voiceprint/", 1)[0] + "/voiceprint"
+VOICEPRINT_BASE = (
+    VOICEPRINT_URL.rsplit("/voiceprint/", 1)[0] + "/voiceprint"
+    if "/voiceprint/" in VOICEPRINT_URL
+    else VOICEPRINT_URL.rstrip("/")
+)
 VOICEPRINT_API_KEY = os.environ.get("VOICEPRINT_API_KEY", "").strip()
 VOICEPRINT_THRESHOLD = float(os.environ.get("VOICEPRINT_THRESHOLD", "0.42"))
-WAKEUP_VP_THRESHOLD = float(os.environ.get("WAKEUP_VP_THRESHOLD", "0.40"))
+WAKEUP_VP_THRESHOLD = float(os.environ.get("WAKEUP_VP_THRESHOLD", "0.38"))
 VOICEPRINT_MIN_MARGIN = float(os.environ.get("VOICEPRINT_MIN_MARGIN", "0.06"))
+
+_vp_http_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _vp_http_client
+    if _vp_http_client is None or _vp_http_client.is_closed:
+        _vp_http_client = httpx.AsyncClient(timeout=3.0)
+    return _vp_http_client
 
 
 def _auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {VOICEPRINT_API_KEY}"} if VOICEPRINT_API_KEY else {}
+
+
+async def identify_speaker_detailed(
+    pcm16_16k: bytes,
+    candidates: list[VoiceprintEntry],
+    threshold: Optional[float] = None,
+) -> tuple[Optional[tuple[VoiceprintEntry, float]], float]:
+    """Run 3D-Speaker ONNX identification. Returns ((matched_entry, score) | None, top_raw_score)."""
+    if not candidates or len(pcm16_16k) < 12800:  # < 0.4s
+        return None, 0.0
+
+    th = threshold if threshold is not None else VOICEPRINT_THRESHOLD
+    # Use up to 8s trailing speech so initial hesitation silence doesn't cut off spoken words
+    max_bytes = 16000 * 2 * 8
+    sample_pcm = pcm16_16k[-max_bytes:] if len(pcm16_16k) > max_bytes else pcm16_16k
+    wav_bytes = pcm16_to_wav(sample_pcm, sample_rate=16000)
+    speaker_ids = ",".join(c.id for c in candidates)
+
+    t0 = time.monotonic()
+    try:
+        client = _get_http_client()
+        resp = await client.post(
+            f"{VOICEPRINT_BASE}/identify",
+            headers=_auth_headers(),
+            data={"speaker_ids": speaker_ids},
+            files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
+            timeout=1.5,
+        )
+        if resp.status_code != 200:
+            log.warning("voiceprint identify HTTP %d: %s", resp.status_code, resp.text[:160])
+            return None, 0.0
+        data = resp.json()
+        sid = str(data.get("speaker_id") or "").strip()
+        score = float(data.get("score") or 0.0)
+        second_sid = str(data.get("second_speaker_id") or "").strip()
+        second_score = float(data.get("second_score") or 0.0)
+        margin = float(data.get("margin") if data.get("margin") is not None else (score - second_score if second_sid else score))
+        elapsed_ms = (time.monotonic() - t0) * 1000
+        name_map = {c.id: c.name for c in candidates}
+        top_lbl = f"{name_map.get(sid, sid[:8])}({score:.3f})" if sid else "-"
+        sec_lbl = f"{name_map.get(second_sid, second_sid[:8])}({second_score:.3f})" if second_sid else "-"
+        log.info(
+            "voiceprint identify: top=%s second=%s margin=%.3f th=%.2f (%.0fms)",
+            top_lbl, sec_lbl, margin, th, elapsed_ms,
+        )
+        if sid and score >= th:
+            # Unconditional ambiguity margin guard when >= 2 enrolled speakers exist
+            req_margin = 0.04 if score >= 0.65 else VOICEPRINT_MIN_MARGIN
+            if second_sid and margin < req_margin:
+                log.info(
+                    "voiceprint identify ambiguous (top=%s second=%s margin=%.3f < %.2f), treating as unknown",
+                    top_lbl, sec_lbl, margin, req_margin,
+                )
+                return None, score
+            for c in candidates:
+                if c.id == sid:
+                    return (c, score), score
+        return None, score
+    except Exception as e:
+        log.warning("voiceprint identify error: %s", e)
+        return None, 0.0
 
 
 async def identify_speaker(
@@ -35,55 +109,8 @@ async def identify_speaker(
     threshold: Optional[float] = None,
 ) -> Optional[tuple[VoiceprintEntry, float]]:
     """Run 3D-Speaker ONNX identification (~36ms). Returns (entry, score) or None."""
-    if not candidates or len(pcm16_16k) < 12800:  # < 0.4s
-        return None
-
-    th = threshold if threshold is not None else VOICEPRINT_THRESHOLD
-    sample_pcm = pcm16_16k[: 16000 * 2 * 6]
-    wav_bytes = pcm16_to_wav(sample_pcm, sample_rate=16000)
-    speaker_ids = ",".join(c.id for c in candidates)
-
-    t0 = time.monotonic()
-    try:
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            resp = await client.post(
-                f"{VOICEPRINT_BASE}/identify",
-                headers=_auth_headers(),
-                data={"speaker_ids": speaker_ids},
-                files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
-            )
-            if resp.status_code != 200:
-                log.warning("voiceprint identify HTTP %d: %s", resp.status_code, resp.text[:160])
-                return None
-            data = resp.json()
-            sid = str(data.get("speaker_id") or "").strip()
-            score = float(data.get("score") or 0.0)
-            second_sid = str(data.get("second_speaker_id") or "").strip()
-            second_score = float(data.get("second_score") or 0.0)
-            margin = float(data.get("margin") if data.get("margin") is not None else (score - second_score if second_sid else score))
-            elapsed_ms = (time.monotonic() - t0) * 1000
-            name_map = {c.id: c.name for c in candidates}
-            top_lbl = f"{name_map.get(sid, sid[:8])}({score:.3f})" if sid else "-"
-            sec_lbl = f"{name_map.get(second_sid, second_sid[:8])}({second_score:.3f})" if second_sid else "-"
-            log.info(
-                "voiceprint identify: top=%s second=%s margin=%.3f th=%.2f (%.0fms)",
-                top_lbl, sec_lbl, margin, th, elapsed_ms,
-            )
-            if sid and score >= th:
-                # Ambiguity guard: when >= 2 candidates exist and score is moderate, require clear margin
-                if second_sid and score < 0.62 and margin < VOICEPRINT_MIN_MARGIN:
-                    log.info(
-                        "voiceprint identify ambiguous (top=%s second=%s margin=%.3f < %.2f), treating as unknown",
-                        top_lbl, sec_lbl, margin, VOICEPRINT_MIN_MARGIN,
-                    )
-                    return None
-                for c in candidates:
-                    if c.id == sid:
-                        return (c, score)
-            return None
-    except Exception as e:
-        log.warning("voiceprint identify error: %s", e)
-        return None
+    matched, _ = await identify_speaker_detailed(pcm16_16k, candidates, threshold=threshold)
+    return matched
 
 
 async def append_speaker_sample(
@@ -169,9 +196,9 @@ async def register_speaker_voiceprint(
         log.warning("voiceprint register error: %s", e)
         return False, f"声纹服务异常：{e}", None
 
-    # Only attach same-turn wakeup audio if voiceprint server confirms speaker consistency (>= 0.38)
+    # Only attach same-turn wakeup audio if voiceprint server confirms speaker consistency (>= 0.36)
     if extra_wakeup_pcm and len(extra_wakeup_pcm) >= 16000:
-        await append_speaker_sample(speaker_id, extra_wakeup_pcm, tag="wakeup", min_consistency=0.38)
+        await append_speaker_sample(speaker_id, extra_wakeup_pcm, tag="wakeup", min_consistency=0.36)
 
     try:
         entry = await asyncio.to_thread(

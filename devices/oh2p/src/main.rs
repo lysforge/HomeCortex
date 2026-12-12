@@ -6,18 +6,18 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::process::Child;
 use tokio::sync::mpsc;
-use tokio::time::{interval, sleep, Instant};
+use tokio::time::{interval, sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::audio::{
     blink_ready, handle_volume_cmd, led_cleanup, led_show, led_shut, request_followup_capture,
-    rms_s16le, AudioPlayer, LED_LISTENING, LED_SPEAKING, LED_THINKING, LED_USER_SPEAKING,
+    rms_s16le, AudioPlayer, DrainingPlayer, LED_LISTENING, LED_SPEAKING, LED_THINKING,
+    LED_USER_SPEAKING,
 };
-use crate::speech::{SpeechInput, SpeechService, SpeechServiceEvent, SpeechTurn, DEFAULT_SOCKET_PATH};
+use crate::speech::{SpeechHandle, SpeechInput, SpeechService, SpeechServiceEvent, SpeechTurn, DEFAULT_SOCKET_PATH};
 
 const MAX_WAKEUP_PCM_BYTES: usize = 16000 * 2 * 3; // 3s cap
 
@@ -32,6 +32,14 @@ enum DrainAction {
     ContinueDialog(u64),
     FinishDialog(u64),
     None,
+}
+
+struct PendingAudioStart {
+    kind: String,
+    sample_rate: u32,
+    title: String,
+    deadline: Instant,
+    buffered: Vec<Vec<u8>>,
 }
 
 enum CapturePhase {
@@ -116,8 +124,8 @@ async fn ws_connection_loop(
             req.headers_mut().insert("Device-Id", hv);
         }
 
-        match tokio_tungstenite::connect_async(req).await {
-            Ok((ws_stream, _)) => {
+        match timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req)).await {
+            Ok(Ok((ws_stream, _))) => {
                 eprintln!("[ws] connected!");
                 backoff_secs = 1;
                 let _ = inbound_tx.send(CloudEvent::Connected).await;
@@ -129,29 +137,51 @@ async fn ws_connection_loop(
                     "sample_rate_in": 16000,
                     "sample_rate_out": 24000,
                 });
-                if let Err(e) = sink.send(Message::Text(hello.to_string().into())).await {
-                    eprintln!("[ws] hello send failed: {e}");
-                    let _ = inbound_tx.send(CloudEvent::Disconnected).await;
-                    continue;
+                match timeout(
+                    Duration::from_secs(8),
+                    sink.send(Message::Text(hello.to_string().into())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        eprintln!("[ws] hello send failed: {e}");
+                        let _ = inbound_tx.send(CloudEvent::Disconnected).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        eprintln!("[ws] hello send timed out");
+                        let _ = inbound_tx.send(CloudEvent::Disconnected).await;
+                        continue;
+                    }
                 }
 
                 while outbound_rx.try_recv().is_ok() {}
 
                 let mut ping_tick = interval(Duration::from_secs(20));
                 ping_tick.tick().await;
+                let mut last_rx = Instant::now();
 
                 loop {
                     tokio::select! {
                         out = outbound_rx.recv() => {
                             let Some(msg) = out else { return; };
-                            if let Err(e) = sink.send(msg).await {
-                                eprintln!("[ws] send error: {e}");
-                                break;
+                            match timeout(Duration::from_secs(8), sink.send(msg)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    eprintln!("[ws] send error: {e}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    eprintln!("[ws] send timed out (8s)");
+                                    break;
+                                }
                             }
                         }
                         inc = stream.next() => {
                             match inc {
                                 Some(Ok(Message::Text(txt))) => {
+                                    last_rx = Instant::now();
                                     if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                                         if inbound_tx.send(CloudEvent::Text(val)).await.is_err() {
                                             return;
@@ -159,14 +189,18 @@ async fn ws_connection_loop(
                                     }
                                 }
                                 Some(Ok(Message::Binary(bin))) => {
+                                    last_rx = Instant::now();
                                     if inbound_tx.send(CloudEvent::Audio(bin.to_vec())).await.is_err() {
                                         return;
                                     }
                                 }
                                 Some(Ok(Message::Ping(p))) => {
-                                    let _ = sink.send(Message::Pong(p)).await;
+                                    last_rx = Instant::now();
+                                    let _ = timeout(Duration::from_secs(5), sink.send(Message::Pong(p))).await;
                                 }
-                                Some(Ok(Message::Pong(_))) => {}
+                                Some(Ok(Message::Pong(_))) => {
+                                    last_rx = Instant::now();
+                                }
                                 Some(Ok(Message::Close(f))) => {
                                     eprintln!("[ws] closed by server: {f:?}");
                                     break;
@@ -183,17 +217,34 @@ async fn ws_connection_loop(
                             }
                         }
                         _ = ping_tick.tick() => {
-                            if let Err(e) = sink.send(Message::Ping(Vec::new().into())).await {
-                                eprintln!("[ws] ping error: {e}");
+                            if last_rx.elapsed() > Duration::from_secs(45) {
+                                eprintln!(
+                                    "[ws] pong/rx timeout ({:.0}s silent), reconnecting",
+                                    last_rx.elapsed().as_secs_f32()
+                                );
                                 break;
+                            }
+                            match timeout(Duration::from_secs(8), sink.send(Message::Ping(Vec::new().into()))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    eprintln!("[ws] ping error: {e}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    eprintln!("[ws] ping send timed out");
+                                    break;
+                                }
                             }
                         }
                     }
                 }
                 let _ = inbound_tx.send(CloudEvent::Disconnected).await;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 eprintln!("[ws] connect error: {e}");
+            }
+            Err(_) => {
+                eprintln!("[ws] connect timed out (10s)");
             }
         }
         sleep(Duration::from_secs(backoff_secs)).await;
@@ -203,6 +254,32 @@ async fn ws_connection_loop(
 
 fn send_json(tx: &mpsc::Sender<Message>, val: Value) {
     let _ = tx.try_send(Message::Text(val.to_string().into()));
+}
+
+async fn begin_audio_playback(
+    player: &mut AudioPlayer,
+    speech_handle: &SpeechHandle,
+    current_turn_id: u64,
+    current_audio_kind: &mut String,
+    kind: &str,
+    sr: u32,
+    title: &str,
+    buffered: Vec<Vec<u8>>,
+) {
+    *current_audio_kind = kind.to_string();
+    if kind == "music" {
+        let _ = speech_handle.finish_dialog(current_turn_id).await;
+        led_cleanup().await;
+        eprintln!("[main] starting music playback ({sr}Hz): {title}");
+    } else {
+        led_shut(LED_THINKING).await;
+        led_shut(LED_LISTENING).await;
+        led_show(LED_SPEAKING).await;
+    }
+    player.start(sr).await;
+    for pcm in buffered {
+        player.write(pcm);
+    }
 }
 
 #[tokio::main]
@@ -236,9 +313,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ));
 
     let mut player = AudioPlayer::new();
-    let mut draining: Option<(Child, DrainAction)> = None;
+    let mut draining: Option<(DrainingPlayer, DrainAction)> = None;
+    let mut pending_audio: Option<PendingAudioStart> = None;
     let mut active_turn: Option<ActiveTurn> = None;
     let mut awaiting_followup: Option<(u64, Instant)> = None;
+    let mut awaiting_reply = false;
     let mut current_turn_id: u64 = 0;
     let mut current_audio_kind = String::new();
     let mut ws_connected = false;
@@ -248,6 +327,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     loop {
         tokio::select! {
+            biased;
             // 1. Hardware mipns-xiaomi speech events (HIGHEST PRIORITY: wakeup barge-in!)
             ev = speech.recv() => {
                 let Some(ev) = ev else {
@@ -267,16 +347,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         let tid = turn.id();
                         eprintln!("[main] WAKEUP turn={tid} mode={}", turn.interaction_mode());
 
-                        let was_busy = player.is_active() || draining.is_some() || active_turn.is_some();
+                        let was_busy = player.is_active()
+                            || draining.is_some()
+                            || pending_audio.is_some()
+                            || active_turn.is_some()
+                            || awaiting_reply
+                            || awaiting_followup.is_some();
+                        pending_audio = None;
                         player.abort_now().await;
-                        if let Some((mut ch, _)) = draining.take() {
-                            let _ = ch.kill().await;
-                            let _ = ch.wait().await;
+                        if let Some((dp, _)) = draining.take() {
+                            dp.abort_now().await;
                         }
                         if let Some(mut old) = active_turn.take() {
                             let _ = old.turn.stop_capture().await;
                         }
                         awaiting_followup = None;
+                        awaiting_reply = false;
                         current_audio_kind.clear();
 
                         if was_busy && ws_connected {
@@ -453,10 +539,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 if wakeup_pcm.len() >= 8000 {
                                     payload["wakeup_pcm_b64"] = Value::String(b64_encode(&wakeup_pcm));
                                 }
+                                awaiting_reply = true;
                                 send_json(&outbound_tx, payload);
                             }
                             CapturePhase::Streaming { sent_bytes, .. } => {
                                 eprintln!("[main] turn={tid} mipns stream ended ({sent_bytes}B)");
+                                awaiting_reply = true;
                                 send_json(&outbound_tx, json!({"type": "audio_end", "turn_id": tid}));
                                 led_show(LED_THINKING).await;
                             }
@@ -470,39 +558,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
 
             // 3. Cancellable drain wait for finishing aplay playback
-            drain_res = async {
+            _ = async {
                 match draining.as_mut() {
-                    Some((child, _)) => child.wait().await,
+                    Some((dp, _)) => dp.wait_done().await,
                     None => std::future::pending().await,
                 }
             } => {
-                let _ = drain_res;
                 if let Some((_, action)) = draining.take() {
-                    match action {
-                        DrainAction::ContinueDialog(tid) => {
-                            led_shut(LED_SPEAKING).await;
-                            if tid == current_turn_id && ws_connected {
-                                eprintln!("[main] playback drained -> opening followup capture (turn={tid})");
-                                if let Err(e) = speech_handle.continue_dialog(tid).await {
-                                    eprintln!("[main] continue_dialog err: {e}");
-                                    led_cleanup().await;
-                                } else {
-                                    led_show(LED_LISTENING).await;
-                                    awaiting_followup = Some((tid, Instant::now() + Duration::from_secs(6)));
-                                    if !request_followup_capture().await {
-                                        awaiting_followup = None;
-                                        let _ = speech_handle.finish_dialog(tid).await;
+                    if let Some(pend) = pending_audio.take() {
+                        begin_audio_playback(
+                            &mut player,
+                            &speech_handle,
+                            current_turn_id,
+                            &mut current_audio_kind,
+                            &pend.kind,
+                            pend.sample_rate,
+                            &pend.title,
+                            pend.buffered,
+                        )
+                        .await;
+                    } else {
+                        match action {
+                            DrainAction::ContinueDialog(tid) => {
+                                led_shut(LED_SPEAKING).await;
+                                if tid == current_turn_id && ws_connected {
+                                    eprintln!("[main] playback drained -> opening followup capture (turn={tid})");
+                                    if let Err(e) = speech_handle.continue_dialog(tid).await {
+                                        eprintln!("[main] continue_dialog err: {e}");
                                         led_cleanup().await;
+                                    } else {
+                                        led_show(LED_LISTENING).await;
+                                        awaiting_followup = Some((tid, Instant::now() + Duration::from_secs(6)));
+                                        if !request_followup_capture().await {
+                                            awaiting_followup = None;
+                                            let _ = speech_handle.finish_dialog(tid).await;
+                                            led_cleanup().await;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        DrainAction::FinishDialog(tid) => {
-                            led_cleanup().await;
-                            let _ = speech_handle.finish_dialog(tid).await;
-                        }
-                        DrainAction::None => {
-                            eprintln!("[main] music playback finished cleanly");
+                            DrainAction::FinishDialog(tid) => {
+                                led_cleanup().await;
+                                let _ = speech_handle.finish_dialog(tid).await;
+                            }
+                            DrainAction::None => {
+                                eprintln!("[main] music playback finished cleanly");
+                            }
                         }
                     }
                 }
@@ -518,11 +619,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                     CloudEvent::Disconnected => {
                         ws_connected = false;
+                        awaiting_reply = false;
+                        pending_audio = None;
                         eprintln!("[main] cloud realtime gateway disconnected");
                         player.abort_now().await;
-                        if let Some((mut ch, _)) = draining.take() {
-                            let _ = ch.kill().await;
-                            let _ = ch.wait().await;
+                        if let Some((dp, _)) = draining.take() {
+                            dp.abort_now().await;
                         }
                         if let Some(mut at) = active_turn.take() {
                             let tid = at.turn.id();
@@ -533,8 +635,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         led_cleanup().await;
                     }
                     CloudEvent::Audio(pcm) => {
-                        if player.is_active() {
-                            player.write(&pcm).await;
+                        if let Some(pend) = pending_audio.as_mut() {
+                            if pend.buffered.len() < 256 {
+                                pend.buffered.push(pcm);
+                            }
+                        } else if player.is_active() {
+                            player.write(pcm);
                         }
                     }
                     CloudEvent::Text(val) => {
@@ -560,6 +666,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                             if let Some(mut finished) = active_turn.take() {
                                                 let _ = finished.turn.stop_capture().await;
                                             }
+                                            awaiting_reply = true;
                                             led_shut(LED_USER_SPEAKING).await;
                                             led_show(LED_THINKING).await;
                                         }
@@ -570,24 +677,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 let kind = val.get("kind").and_then(Value::as_str).unwrap_or("speech");
                                 let tid = val.get("turn_id").and_then(Value::as_u64).unwrap_or(0);
                                 let sr = val.get("sample_rate").and_then(Value::as_u64).unwrap_or(24000) as u32;
+                                let title = val.get("title").and_then(Value::as_str).unwrap_or("");
                                 if tid != 0 && tid != current_turn_id {
                                     continue;
                                 }
-                                if let Some((mut ch, _)) = draining.take() {
-                                    let _ = tokio::time::timeout(Duration::from_secs(3), ch.wait()).await;
-                                    let _ = ch.kill().await;
-                                }
-                                current_audio_kind = kind.to_string();
-                                if kind == "music" {
-                                    let _ = speech_handle.finish_dialog(current_turn_id).await;
-                                    led_cleanup().await;
-                                    eprintln!("[main] starting music playback ({sr}Hz): {}", val.get("title").and_then(Value::as_str).unwrap_or(""));
+                                awaiting_reply = false;
+                                pending_audio = None;
+                                if kind == "music" && draining.is_some() {
+                                    // Let spoken reply finish draining cleanly without blocking select! / wakeup
+                                    pending_audio = Some(PendingAudioStart {
+                                        kind: kind.to_string(),
+                                        sample_rate: sr,
+                                        title: title.to_string(),
+                                        deadline: Instant::now() + Duration::from_secs(3),
+                                        buffered: Vec::new(),
+                                    });
                                 } else {
-                                    led_shut(LED_THINKING).await;
-                                    led_shut(LED_LISTENING).await;
-                                    led_show(LED_SPEAKING).await;
+                                    if let Some((dp, _)) = draining.take() {
+                                        dp.abort_now().await;
+                                    }
+                                    begin_audio_playback(
+                                        &mut player,
+                                        &speech_handle,
+                                        current_turn_id,
+                                        &mut current_audio_kind,
+                                        kind,
+                                        sr,
+                                        title,
+                                        Vec::new(),
+                                    )
+                                    .await;
                                 }
-                                player.start(sr).await;
                             }
                             "audio_end" => {
                                 let kind = val.get("kind").and_then(Value::as_str).unwrap_or("speech");
@@ -596,6 +716,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 if tid != 0 && tid != current_turn_id && kind != "music" {
                                     continue;
                                 }
+                                awaiting_reply = false;
+                                if pending_audio.as_ref().is_some_and(|p| p.kind == kind) {
+                                    // Flush pending short audio if audio_end arrived before drain finished
+                                    if let Some((dp, _)) = draining.take() {
+                                        dp.abort_now().await;
+                                    }
+                                    if let Some(pend) = pending_audio.take() {
+                                        begin_audio_playback(
+                                            &mut player,
+                                            &speech_handle,
+                                            current_turn_id,
+                                            &mut current_audio_kind,
+                                            &pend.kind,
+                                            pend.sample_rate,
+                                            &pend.title,
+                                            pend.buffered,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 let action = if kind == "music" {
                                     DrainAction::None
                                 } else if cont {
@@ -603,8 +743,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 } else {
                                     DrainAction::FinishDialog(current_turn_id)
                                 };
-                                if let Some(ch) = player.take_draining_child() {
-                                    draining = Some((ch, action));
+                                if let Some(dp) = player.take_draining() {
+                                    draining = Some((dp, action));
                                 } else {
                                     match action {
                                         DrainAction::ContinueDialog(t) => {
@@ -631,10 +771,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 let v = val.get("value").and_then(Value::as_i64).map(|x| x as i32);
                                 eprintln!("[main] device_cmd={cmd} value={v:?}");
                                 if cmd == "stop_music" || cmd == "stop_audio" {
+                                    pending_audio = None;
                                     player.abort_now().await;
-                                    if let Some((mut ch, _)) = draining.take() {
-                                        let _ = ch.kill().await;
-                                        let _ = ch.wait().await;
+                                    if let Some((dp, _)) = draining.take() {
+                                        dp.abort_now().await;
                                     }
                                 } else {
                                     handle_volume_cmd(cmd, v).await;
@@ -688,6 +828,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                     }
                                 }
                                 let _ = at.turn.stop_capture().await;
+                                awaiting_reply = true;
                                 send_json(&outbound_tx, payload);
                             }
                             "idle_timeout" => {
@@ -700,12 +841,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             "local_silence_end" => {
                                 eprintln!("[main] turn={tid} local silence fallback -> audio_end");
                                 let _ = at.turn.stop_capture().await;
+                                awaiting_reply = true;
                                 send_json(&outbound_tx, json!({"type": "audio_end", "turn_id": tid}));
                                 led_shut(LED_USER_SPEAKING).await;
                                 led_show(LED_THINKING).await;
                             }
                             _ => {}
                         }
+                    }
+                }
+
+                if pending_audio.as_ref().is_some_and(|p| now >= p.deadline) {
+                    if let Some((dp, _)) = draining.take() {
+                        dp.abort_now().await;
+                    }
+                    if let Some(pend) = pending_audio.take() {
+                        begin_audio_playback(
+                            &mut player,
+                            &speech_handle,
+                            current_turn_id,
+                            &mut current_audio_kind,
+                            &pend.kind,
+                            pend.sample_rate,
+                            &pend.title,
+                            pend.buffered,
+                        )
+                        .await;
                     }
                 }
 

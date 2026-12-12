@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from array import array
@@ -209,6 +210,8 @@ class LongTermMemoryStore:
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self._custom_db_path = db_path
         self._custom_conn: Optional[sqlite3.Connection] = None
+        self._custom_lock = threading.RLock()
+        self._schema_ready = False
 
     def _connect(self) -> sqlite3.Connection:
         if self._custom_db_path is not None:
@@ -224,14 +227,14 @@ class LongTermMemoryStore:
         import db as hc_db
 
         conn = hc_db._get_conn()
-        conn.executescript(_MEM_SCHEMA_SQL)
+        if not self._schema_ready:
+            conn.executescript(_MEM_SCHEMA_SQL)
+            self._schema_ready = True
         return conn
 
     def _lock(self):
         if self._custom_db_path is not None:
-            import contextlib
-
-            return contextlib.nullcontext()
+            return self._custom_lock
         import db as hc_db
 
         return hc_db._LOCK
@@ -364,6 +367,7 @@ class LongTermMemoryStore:
                     if old_vec is not None and cosine_similarity(new_vec, old_vec) >= 0.93:
                         is_dup = True
                 if is_dup:
+                    ev_d = (event_date or "").strip()[:20]
                     conn.execute(
                         """
                         UPDATE hc_memories
@@ -377,11 +381,16 @@ class LongTermMemoryStore:
                         """,
                         (
                             clean, cat, kw, imp, pin,
-                            event_date, event_date,
+                            ev_d, ev_d,
                             embedding, embed_model, embed_model,
                             now, r["id"],
                         ),
                     )
+                    if supersede_id and str(r["id"]) != supersede_id:
+                        conn.execute(
+                            "UPDATE hc_memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND status = 'active'",
+                            (r["id"], now, supersede_id),
+                        )
                     conn.commit()
                     updated = conn.execute("SELECT * FROM hc_memories WHERE id = ?", (r["id"],)).fetchone()
                     return self._row_to_dict(updated), "updated"
@@ -469,24 +478,43 @@ class LongTermMemoryStore:
                 new_pin = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
                 new_ed = event_date.strip()[:20] if event_date is not None else str(row["event_date"])
                 new_kw = " ".join(sorted(tokenize_hybrid(new_content)))[:800]
+                content_changed = new_content != str(row["content"])
                 now = time.time()
-                conn.execute(
-                    """
-                    UPDATE hc_memories
-                    SET content = ?, member = ?, category = ?, keywords = ?,
-                        importance = ?, pinned = ?, event_date = ?,
-                        embedding = COALESCE(?, embedding),
-                        embed_model = CASE WHEN ? != '' THEN ? ELSE embed_model END,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        new_content, new_member, new_cat, new_kw,
-                        new_imp, new_pin, new_ed,
-                        emb, EMBED_MODEL if emb else "", EMBED_MODEL if emb else "",
-                        now, mem_id,
-                    ),
-                )
+                if content_changed and emb is None:
+                    # Never retain stale embedding from old content when offline; let backfill recompute it
+                    conn.execute(
+                        """
+                        UPDATE hc_memories
+                        SET content = ?, member = ?, category = ?, keywords = ?,
+                            importance = ?, pinned = ?, event_date = ?,
+                            embedding = NULL, embed_model = '',
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_content, new_member, new_cat, new_kw,
+                            new_imp, new_pin, new_ed,
+                            now, mem_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE hc_memories
+                        SET content = ?, member = ?, category = ?, keywords = ?,
+                            importance = ?, pinned = ?, event_date = ?,
+                            embedding = COALESCE(?, embedding),
+                            embed_model = CASE WHEN ? != '' THEN ? ELSE embed_model END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_content, new_member, new_cat, new_kw,
+                            new_imp, new_pin, new_ed,
+                            emb, EMBED_MODEL if emb else "", EMBED_MODEL if emb else "",
+                            now, mem_id,
+                        ),
+                    )
                 conn.commit()
                 updated = conn.execute("SELECT * FROM hc_memories WHERE id = ?", (mem_id,)).fetchone()
                 return self._row_to_dict(updated) if updated else None
@@ -528,7 +556,9 @@ class LongTermMemoryStore:
             if category and category != "all":
                 clauses.append("category = ?")
                 params.append(category.strip())
-            if member and member not in ("all", "family"):
+            if member == "family":
+                clauses.append("member = 'family'")
+            elif member and member != "all":
                 # Always include both the specific member AND shared 'family' facts
                 clauses.append("(member = ? OR member = 'family')")
                 params.append(member.strip())

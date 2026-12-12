@@ -621,8 +621,8 @@ def load_agent_context(device_id: str = "") -> AgentContext:
             )
 
         aid = str(agent["id"])
-        dash_key = os.environ.get("DASHSCOPE_API_KEY", "").strip() or str(agent["dashscope_api_key"] or "").strip()
-        ds_key = os.environ.get("DEEPSEEK_API_KEY", "").strip() or str(agent["deepseek_api_key"] or "").strip()
+        dash_key = str(agent["dashscope_api_key"] or "").strip() or os.environ.get("DASHSCOPE_API_KEY", "").strip()
+        ds_key = str(agent["deepseek_api_key"] or "").strip() or os.environ.get("DEEPSEEK_API_KEY", "").strip()
         ds_url = str(agent["deepseek_base_url"] or "https://api.deepseek.com").strip().rstrip("/")
         ds_model = str(agent["deepseek_model"] or "deepseek-chat").strip()
         voice_name = str(agent["voice_name"] or os.environ.get("QWEN_REALTIME_VOICE", "Tina")).strip() or "Tina"

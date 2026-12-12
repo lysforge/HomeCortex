@@ -260,13 +260,22 @@ async fn run_service(
     loop {
         tokio::select! {
             packet = socket.recv_from(&mut buffer) => {
-                let (size, peer) = packet?;
+                let (size, peer) = match packet {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("[speech] recv_from error (continuing): {err}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let Some(peer_path) = peer.as_pathname().map(Path::to_path_buf) else {
                     continue;
                 };
                 match decode_speech_upward(&buffer[..size]) {
                     Ok(Some(event)) => {
-                        handle_upward(&socket, &peer_path, &event_tx, &handle, &mut state, event).await?;
+                        if let Err(err) = handle_upward(&socket, &peer_path, &event_tx, &handle, &mut state, event).await {
+                            eprintln!("[speech] handle_upward transient error (continuing): {err}");
+                        }
                     }
                     Ok(None) => {}
                     Err(err) => eprintln!("[speech] malformed datagram ({size}B): {err}"),

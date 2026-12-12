@@ -27,11 +27,17 @@ MAX_PLAYLIST_ITEMS = 30
 MAX_CONTINUOUS_SECS = 7200  # 2 hours safety cap
 
 DERIVATIVE_KEYWORDS = (
-    "live", "演唱会", "伴奏", "instrumental", "inst", "remix", "cover", "翻唱",
-    "dj", "dj版", "funky", "纯音乐", "轻音乐", "钢琴版", "吉他版", "古筝",
+    "演唱会", "伴奏", "instrumental", "remix", "翻唱",
+    "dj版", "funky", "纯音乐", "轻音乐", "钢琴版", "吉他版", "古筝",
     "笛子", "器乐", "演奏", "bgm", "电音", "electronic", "串烧", "改编",
     "片段", "剪辑", "伴奏版",
 )
+_ASCII_DERIV_RE = re.compile(r"(?<![a-z0-9])(live|inst|cover|dj|remix|bgm)(?![a-z0-9])", re.IGNORECASE)
+
+
+def _has_derivative_keyword(text: str) -> bool:
+    low = (text or "").lower()
+    return any(dk in low for dk in DERIVATIVE_KEYWORDS) or bool(_ASCII_DERIV_RE.search(low))
 
 SERIES_HINTS = ("故事", "儿歌", "第一季", "第二季", "第三季", "全集", "合集", "系列", "汪汪队", "宝宝巴士", "贝乐虎", "连播", "列表")
 
@@ -56,12 +62,23 @@ class MusicPlan:
 def save_last_music_plan(plan: MusicPlan) -> None:
     try:
         LAST_MUSIC_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # Keep up to 240 tracks centered around current index so episode 61+ is never truncated
+        tracks_all = plan.tracks
+        if len(tracks_all) > 240:
+            start = max(0, min(plan.index - 20, len(tracks_all) - 240))
+            sliced = tracks_all[start : start + 240]
+            saved_idx = plan.index - start
+        else:
+            sliced = tracks_all
+            saved_idx = plan.index % max(1, len(tracks_all))
         payload = {
             "mode": plan.mode,
-            "index": plan.index,
-            "tracks": [[str(p), t] for p, t in plan.tracks[:60]],
+            "index": saved_idx,
+            "tracks": [[str(p), t] for p, t in sliced],
         }
-        LAST_MUSIC_STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp = LAST_MUSIC_STATE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(LAST_MUSIC_STATE_PATH)
     except Exception as e:
         log.warning("save_last_music_plan failed: %s", e)
 
@@ -110,34 +127,43 @@ def list_local_music(force: bool = False) -> list[str]:
 
 
 def find_best_local_match(query: str, music_files: list[str]) -> Optional[str]:
-    q = (query or "").strip().lower()
+    q_raw = re.sub(r"[《》〈〉「」【】\[\]()（）,，.。!！?？'\"`]+", " ", (query or "")).strip().lower()
+    q = re.sub(r"\s+", " ", q_raw)
     if not q or q in ("random", "随便", "随机", "来首歌", "放首歌", "下一首"):
         return random.choice(music_files) if music_files else None
 
-    wants_deriv = any(dk in q for dk in DERIVATIVE_KEYWORDS)
-    q_core = re.sub(r"(的故事|故事|儿歌|歌曲|音乐|全集|专辑|一首|播放|放一下|来一首|循环|单曲循环|连播|列表)", " ", q).strip()
+    wants_deriv = _has_derivative_keyword(q)
+    q_core = re.sub(
+        r"(的故事|故事|儿歌|歌曲|音乐|全集|专辑|放一首|放首|放一下|听一首|听一下|来一首|来首|一首|播放|循环|单曲循环|连播|列表)",
+        " ",
+        q,
+    ).strip()
+    q_core = re.sub(r"^(?:放|播|听)\s+", "", q_core).strip()
     q_split = re.sub(r"(第[一二三四五六七八九十0-9]+[季集])", r" \1 ", q_core or q)
     tokens = [t for t in re.split(r"[\s的之与和&/\-_·]+", q_split) if t]
 
     candidates: list[tuple[float, str]] = []
     for music_file in music_files:
         stem = os.path.splitext(os.path.basename(music_file))[0].strip().lower()
+        rel_searchable = os.path.splitext(music_file)[0].replace("/", " ").strip().lower()
         if not stem:
             continue
-        is_deriv = any(dk in stem for dk in DERIVATIVE_KEYWORDS)
+        is_deriv = _has_derivative_keyword(stem)
+        stem_compact = re.sub(r"[\s\-_·]+", "", stem)
+        q_compact = re.sub(r"[\s\-_·]+", "", q_core or q)
         score = 0.0
-        if stem == q or stem.replace(" ", "") == q.replace(" ", ""):
+        if stem == q or stem_compact == q_compact:
             score = 1.0
-        elif len(tokens) >= 2 and all(t in stem for t in tokens):
+        elif len(tokens) >= 2 and all(t in rel_searchable for t in tokens):
             score = 0.95
-        elif len(q) >= 2 and q in stem:
+        elif len(q) >= 2 and q in rel_searchable:
             score = 0.88
-        elif q_core and len(q_core) >= 2 and q_core in stem:
+        elif q_core and len(q_core) >= 2 and q_core in rel_searchable:
             score = 0.84
-        elif len(tokens) == 1 and len(tokens[0]) >= 2 and tokens[0] in stem:
+        elif len(tokens) == 1 and len(tokens[0]) >= 2 and tokens[0] in rel_searchable:
             score = 0.82
         else:
-            ratio = difflib.SequenceMatcher(None, q, stem).ratio()
+            ratio = difflib.SequenceMatcher(None, q_compact, stem_compact).ratio()
             if ratio >= 0.74:
                 score = ratio
 
@@ -252,11 +278,13 @@ def _parse_song_cards(page_html: str) -> list[dict[str, Any]]:
 
 
 def _sort_songs_by_relevance(songs: list[dict[str, Any]], keyword: str) -> list[dict[str, Any]]:
-    kw = (keyword or "").strip().lower()
+    kw_raw = re.sub(r"[《》〈〉「」【】\[\]()（）,，.。!！?？'\"`]+", " ", (keyword or "")).strip().lower()
+    kw = re.sub(r"\s+", " ", kw_raw)
     if not kw or not songs:
-        return songs
-    wants_deriv = any(dk in kw for dk in DERIVATIVE_KEYWORDS)
-    tokens = [t for t in re.split(r"[\s的之与和&/\-_]+", kw) if t]
+        return []
+    wants_deriv = _has_derivative_keyword(kw)
+    tokens = [t for t in re.split(r"[\s的之与和&/\-_]+", kw) if len(t) >= 2]
+    kw_compact = kw.replace(" ", "")
 
     def _score(s: dict[str, Any]) -> float:
         name = str(s.get("name") or "").strip().lower()
@@ -267,31 +295,44 @@ def _sort_songs_by_relevance(songs: list[dict[str, Any]], keyword: str) -> list[
         if not name:
             return -1000.0
         combined = f"{artist} {name}"
+        name_compact = name.replace(" ", "")
+        combined_compact = combined.replace(" ", "")
         score = 0.0
         kw_artist = bool(artist and len(artist) >= 2 and artist in kw)
-        kw_name = bool(name and len(name) >= 1 and name in kw)
-        tok_artist = any(len(t) >= 2 and t in artist for t in tokens)
-        tok_name = any(len(t) >= 1 and t in name for t in tokens)
-        if (kw_artist and kw_name) or (tok_artist and tok_name):
+        kw_name = bool(name and len(name) >= 2 and name in kw)
+        # Require DISTINCT tokens to match artist vs title so "Baby Shark" doesn't double-score "BabyBus - Baby Song"
+        artist_toks = {t for t in tokens if t in artist}
+        name_toks = {t for t in tokens if t in name}
+        distinct_both = bool(artist_toks and name_toks and (len(artist_toks | name_toks) >= 2))
+        if (kw_artist and kw_name) or distinct_both:
             score = 1200.0
-            if name == kw or combined.replace(" ", "") == kw.replace(" ", "").replace("的", ""):
+            if name == kw or combined_compact == kw_compact.replace("的", ""):
                 score += 500.0
-            elif kw_name and len(name) >= 2:
+            elif kw_name:
                 score += 300.0
-        elif name == kw or combined == kw:
+        elif name == kw or name_compact == kw_compact or combined == kw:
             score = 1000.0
-        elif kw in name:
+        elif kw in name or (len(kw_compact) >= 2 and kw_compact in name_compact):
             score = 500.0
-        elif kw_name or tok_name:
-            score = 200.0
-        elif kw_artist or tok_artist:
-            score = 100.0
-        if not wants_deriv and any(dk in name or dk in album or dk in artist for dk in DERIVATIVE_KEYWORDS):
+        elif tokens and all(t in name for t in tokens):
+            score = 450.0
+        elif kw_name:
+            score = 260.0
+        elif name_toks:
+            # Penalize partial English/multi-token misses so "Baby Shark" doesn't blindly accept "Baby"
+            coverage = len(name_toks) / max(1, len(tokens))
+            score = 240.0 * coverage
+        elif kw_artist or artist_toks:
+            score = 160.0
+        else:
+            # No meaningful title/artist match at all -> reject!
+            return -500.0
+
+        if not wants_deriv and _has_derivative_keyword(f"{name} {album} {artist}"):
             score -= 400.0
-        # Prefer licensed music platforms over Bilibili user covers unless user named artist/cover
         if source == "bilibili" and not wants_deriv and not kw_artist:
             score -= 140.0
-        if 0 < dur < 50:
+        if 0 < dur < 40:
             score -= 300.0
         elif dur >= 90:
             score += 40.0
@@ -300,7 +341,11 @@ def _sort_songs_by_relevance(songs: list[dict[str, Any]], keyword: str) -> list[
         score -= len(name) * 0.1
         return score
 
-    return sorted(songs, key=_score, reverse=True)
+    scored = [(_score(s), s) for s in songs]
+    # Enforce minimum relevance floor so unrelated tracks are never downloaded & played!
+    relevant = [(sc, s) for sc, s in scored if sc >= 140.0]
+    relevant.sort(key=lambda x: x[0], reverse=True)
+    return [s for _, s in relevant]
 
 
 def _build_download_url(song: dict[str, Any]) -> str:
@@ -326,7 +371,8 @@ def _safe_filename(name: str, artist: str) -> str:
 
 def _is_valid_mp3(path: Path) -> bool:
     try:
-        head = path.read_bytes()[:16]
+        with path.open("rb") as f:
+            head = f.read(16)
         return len(head) >= 4 and (head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0))
     except Exception:
         return False
@@ -345,13 +391,15 @@ def _transcode_to_mp3(src_path: Path, dst_path: Path) -> bool:
 
 
 async def search_and_download_online(query: str) -> Optional[str]:
-    if not MUSIC_DL_BASE or not query:
+    clean_q = re.sub(r"[《》〈〉「」【】\[\]()（）,，.。!！?？'\"`]+", " ", (query or "")).strip()
+    if not MUSIC_DL_BASE or not clean_q or clean_q.lower() in ("random", "随便", "随机", "来首歌", "放首歌"):
         return None
     online_dir = Path(MUSIC_DIR) / "online"
     online_dir.mkdir(parents=True, exist_ok=True)
-    params = [("q", query), ("type", "song"), ("page", "1")] + [("sources", s) for s in MUSIC_DL_SOURCES]
+    params = [("q", clean_q), ("type", "song"), ("page", "1")] + [("sources", s) for s in MUSIC_DL_SOURCES]
+    total_deadline = time.monotonic() + 20.0
     try:
-        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             resp = await client.get(
                 f"{MUSIC_DL_BASE}/search",
                 params=params,
@@ -359,33 +407,40 @@ async def search_and_download_online(query: str) -> Optional[str]:
             )
             if resp.status_code != 200:
                 return None
-            songs = _sort_songs_by_relevance(_parse_song_cards(resp.text), query)
+            songs = _sort_songs_by_relevance(_parse_song_cards(resp.text), clean_q)
             if not songs:
+                log.info("Online search for %r had no relevant candidates", clean_q)
                 return None
-            for cand in songs[:5]:
+            for cand in songs[:4]:
+                if time.monotonic() >= total_deadline:
+                    log.warning("Online music download reached 20s deadline for %r", clean_q)
+                    break
                 dl_url = _build_download_url(cand)
-                base_name = _safe_filename(cand.get("name") or query, cand.get("artist") or "")
+                base_name = _safe_filename(cand.get("name") or clean_q, cand.get("artist") or "")
                 final_mp3 = online_dir / f"{base_name}.mp3"
                 if final_mp3.exists() and final_mp3.stat().st_size > 120_000:
                     return str(final_mp3.relative_to(MUSIC_DIR))
                 tmp_raw = online_dir / f".tmp_{int(time.time()*1000)}_{random.randint(100,999)}.bin"
                 tmp_mp3 = online_dir / f".tmp_{int(time.time()*1000)}_{random.randint(100,999)}.mp3"
                 try:
-                    async with client.stream("GET", dl_url, timeout=18.0) as dresp:
+                    rem = max(3.0, total_deadline - time.monotonic())
+                    async with client.stream("GET", dl_url, timeout=min(12.0, rem)) as dresp:
                         if dresp.status_code != 200:
                             continue
                         ctype = (dresp.headers.get("content-type") or "").lower()
                         if "text/html" in ctype or "application/json" in ctype:
                             continue
                         written = 0
+                        oversized = False
                         with tmp_raw.open("wb") as f:
                             async for chunk in dresp.aiter_bytes(chunk_size=65536):
                                 if chunk:
                                     f.write(chunk)
                                     written += len(chunk)
                                     if written > 40 * 1024 * 1024:
+                                        oversized = True
                                         break
-                    if written < 120_000:
+                    if oversized or written < 120_000:
                         continue
                     if _is_valid_mp3(tmp_raw):
                         tmp_raw.replace(final_mp3)
@@ -395,7 +450,7 @@ async def search_and_download_online(query: str) -> Optional[str]:
                             continue
                         tmp_mp3.replace(final_mp3)
                     log.info("Online music downloaded: %s (%d KB, src=%s)", final_mp3.name, final_mp3.stat().st_size // 1024, cand.get("source"))
-                    list_local_music(force=True)
+                    await asyncio.to_thread(list_local_music, True)
                     return str(final_mp3.relative_to(MUSIC_DIR))
                 except Exception as e:
                     log.warning("Download candidate failed (%s): %s", cand.get("source"), e)
@@ -413,13 +468,13 @@ async def search_and_download_online(query: str) -> Optional[str]:
 
 async def resolve_music_plan(query: str, play_mode: str = "auto") -> Optional[MusicPlan]:
     """Resolve a song or series into a MusicPlan supporting single, loop_single, and playlist modes."""
-    files = list_local_music()
+    files = await asyncio.to_thread(list_local_music)
     rel = find_best_local_match(query, files)
     if not rel:
         log.info("Local miss for %r; trying go-music-dl...", query)
         rel = await search_and_download_online(query)
         if rel:
-            files = list_local_music(force=True)
+            files = await asyncio.to_thread(list_local_music, True)
     if not rel:
         return None
     full_path = Path(MUSIC_DIR) / rel
@@ -445,27 +500,47 @@ async def stream_audio_file_pcm24(
     send_chunk: Callable[[bytes], Awaitable[None]],
     cancel_event: asyncio.Event,
 ) -> bool:
-    """Decode audio_path via ffmpeg into paced 24kHz mono S16_LE PCM chunks. Returns True if completed."""
+    """Decode audio_path via ffmpeg into paced 24kHz mono S16_LE PCM chunks. Returns True only on valid completion."""
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-v", "error", "-i", str(audio_path),
         "-vn", "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1",
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     bytes_per_sec = 24000 * 2
     chunk_size = 4800  # 100ms
-    prebuffer_sec = 1.2
+    prebuffer_sec = 0.5
     sent_bytes = 0
+    carry = b""
     t0 = time.monotonic()
 
     try:
         assert proc.stdout is not None
         while not cancel_event.is_set():
-            chunk = await proc.stdout.read(chunk_size)
+            read_task = asyncio.create_task(proc.stdout.read(chunk_size))
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            done, pending = await asyncio.wait(
+                {read_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if cancel_event.is_set() or cancel_task in done:
+                return False
+            chunk = read_task.result()
             if not chunk:
-                return not cancel_event.is_set()
-            await send_chunk(chunk)
-            sent_bytes += len(chunk)
+                rc = await proc.wait()
+                return (not cancel_event.is_set()) and sent_bytes > 0 and rc == 0
+            data = carry + chunk
+            if len(data) % 2 == 1:
+                carry = data[-1:]
+                data = data[:-1]
+            else:
+                carry = b""
+            if not data:
+                continue
+            await send_chunk(data)
+            sent_bytes += len(data)
             audio_sec = sent_bytes / bytes_per_sec
             target_elapsed = audio_sec - prebuffer_sec
             if target_elapsed > 0:
@@ -486,6 +561,25 @@ async def stream_audio_file_pcm24(
             await proc.wait()
 
 
+async def _send_paced_silence(
+    send_chunk: Callable[[bytes], Awaitable[None]],
+    cancel_event: asyncio.Event,
+    duration_sec: float = 0.5,
+) -> bool:
+    chunk = b"\x00" * 4800  # 100ms at 24kHz 16-bit mono
+    steps = max(1, int(round(duration_sec / 0.1)))
+    for _ in range(steps):
+        if cancel_event.is_set():
+            return False
+        await send_chunk(chunk)
+        try:
+            await asyncio.wait_for(cancel_event.wait(), timeout=0.09)
+            return False
+        except asyncio.TimeoutError:
+            pass
+    return not cancel_event.is_set()
+
+
 async def stream_music_plan_pcm24(
     plan: MusicPlan,
     send_chunk: Callable[[bytes], Awaitable[None]],
@@ -493,7 +587,6 @@ async def stream_music_plan_pcm24(
     on_track_start: Optional[Callable[[int, str], None]] = None,
 ) -> bool:
     """Stream a MusicPlan supporting single, loop_single, and continuous playlist modes."""
-    silence_gap = b"\x00" * (24000 * 2 * 6 // 10)  # 0.6s smooth quiet gap between tracks/loops
     started_at = time.monotonic()
     played_count = 0
 
@@ -505,7 +598,7 @@ async def stream_music_plan_pcm24(
         track_path, track_title = plan.current_track
         if on_track_start:
             on_track_start(plan.index, track_title)
-        save_last_music_plan(plan)
+        await asyncio.to_thread(save_last_music_plan, plan)
 
         completed = await stream_audio_file_pcm24(track_path, send_chunk, cancel_event)
         if not completed or cancel_event.is_set():
@@ -516,11 +609,13 @@ async def stream_music_plan_pcm24(
             return True
         elif plan.mode == "loop_single":
             log.info("Looping track #%d: %s", played_count + 1, track_title)
-            await send_chunk(silence_gap)
+            if not await _send_paced_silence(send_chunk, cancel_event, 0.5):
+                return False
         elif plan.mode == "playlist":
             next_path, next_title = plan.advance(1)
             log.info("Playlist advancing -> [%d/%d] %s", plan.index + 1, len(plan.tracks), next_title)
-            await send_chunk(silence_gap)
+            if not await _send_paced_silence(send_chunk, cancel_event, 0.5):
+                return False
         else:
             return True
     return False

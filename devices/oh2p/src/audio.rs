@@ -2,7 +2,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::Command;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 
 pub const LED_THINKING: u8 = 2;
@@ -10,23 +12,45 @@ pub const LED_LISTENING: u8 = 3;
 pub const LED_USER_SPEAKING: u8 = 4;
 pub const LED_SPEAKING: u8 = 5;
 
+const PLAYER_QUEUE_CAPACITY: usize = 512;
+
+pub struct DrainingPlayer {
+    abort_tx: Option<oneshot::Sender<()>>,
+    done_rx: oneshot::Receiver<()>,
+}
+
+impl DrainingPlayer {
+    pub async fn wait_done(&mut self) {
+        let _ = (&mut self.done_rx).await;
+    }
+
+    pub async fn abort_now(mut self) {
+        if let Some(tx) = self.abort_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(400), self.done_rx).await;
+    }
+}
+
 pub struct AudioPlayer {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    pcm_tx: Option<mpsc::Sender<Vec<u8>>>,
+    abort_tx: Option<oneshot::Sender<()>>,
+    done_rx: Option<oneshot::Receiver<()>>,
     sample_rate: u32,
 }
 
 impl AudioPlayer {
     pub fn new() -> Self {
         Self {
-            child: None,
-            stdin: None,
+            pcm_tx: None,
+            abort_tx: None,
+            done_rx: None,
             sample_rate: 24000,
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.child.is_some()
+        self.pcm_tx.is_some()
     }
 
     pub async fn start(&mut self, sample_rate: u32) {
@@ -53,8 +77,61 @@ impl AudioPlayer {
             .spawn();
         match res {
             Ok(mut child) => {
-                self.stdin = child.stdin.take();
-                self.child = Some(child);
+                let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<u8>>(PLAYER_QUEUE_CAPACITY);
+                let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
+                let (done_tx, done_rx) = oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let mut aborted = false;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut abort_rx => {
+                                    aborted = true;
+                                    break;
+                                }
+                                chunk = pcm_rx.recv() => {
+                                    let Some(pcm) = chunk else {
+                                        break;
+                                    };
+                                    if pcm.is_empty() {
+                                        continue;
+                                    }
+                                    let write_res = tokio::select! {
+                                        biased;
+                                        _ = &mut abort_rx => {
+                                            aborted = true;
+                                            break;
+                                        }
+                                        res = stdin.write_all(&pcm) => res,
+                                    };
+                                    if let Err(e) = write_res {
+                                        eprintln!("[audio] aplay write error: {e}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        drop(stdin);
+                    }
+                    if aborted {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = &mut abort_rx => {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
+                            _ = child.wait() => {}
+                        }
+                    }
+                    let _ = done_tx.send(());
+                });
+                self.pcm_tx = Some(pcm_tx);
+                self.abort_tx = Some(abort_tx);
+                self.done_rx = Some(done_rx);
             }
             Err(e) => {
                 eprintln!("[audio] failed to spawn aplay: {e}");
@@ -62,38 +139,40 @@ impl AudioPlayer {
         }
     }
 
-    pub async fn write(&mut self, pcm: &[u8]) {
+    /// Non-blocking enqueue so the main tokio::select! loop (wakeup barge-in!) NEVER stalls on ALSA.
+    pub fn write(&mut self, pcm: Vec<u8>) {
         if pcm.is_empty() {
             return;
         }
-        if let Some(stdin) = self.stdin.as_mut() {
-            if let Err(e) = stdin.write_all(pcm).await {
-                eprintln!("[audio] aplay write error: {e}");
-                self.stdin = None;
+        if let Some(tx) = self.pcm_tx.as_ref() {
+            match tx.try_send(pcm) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    eprintln!("[audio] aplay queue full, dropping frame to keep wakeup responsive");
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.pcm_tx = None;
+                }
             }
         }
     }
 
-    /// Close stdin so aplay plays out its remaining ALSA buffer cleanly, and return the Child
-    /// so the caller can wait for drain inside a tokio::select! (still interruptible by wakeup!).
-    pub fn take_draining_child(&mut self) -> Option<Child> {
-        drop(self.stdin.take());
-        self.child.take()
-    }
-
-    #[allow(dead_code)]
-    pub async fn finish_and_drain(&mut self) {
-        if let Some(mut child) = self.take_draining_child() {
-            let _ = tokio::time::timeout(Duration::from_secs(4), child.wait()).await;
-            let _ = child.kill().await;
-        }
+    /// Close PCM queue so the writer task flushes remaining frames, closes aplay stdin, and drains ALSA cleanly
+    /// while remaining instantaneously interruptible via wakeup barge-in.
+    pub fn take_draining(&mut self) -> Option<DrainingPlayer> {
+        drop(self.pcm_tx.take());
+        let done_rx = self.done_rx.take()?;
+        let abort_tx = self.abort_tx.take();
+        Some(DrainingPlayer { abort_tx, done_rx })
     }
 
     pub async fn abort_now(&mut self) {
-        drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        drop(self.pcm_tx.take());
+        if let Some(tx) = self.abort_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.done_rx.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(400), rx).await;
         }
     }
 }

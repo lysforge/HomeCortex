@@ -469,14 +469,25 @@ async def _handle_overview(request: web.Request) -> web.Response:
                 "online": False,
             })
 
+    brain_mode = os.environ.get("BRAIN_MODE", "cascade").strip().lower()
+    if brain_mode == "cascade":
+        from cascade import CASCADE_ASR_MODEL, CASCADE_LLM_MODEL, resolve_cascade_tts_spec
+        _, ov_tts_model, ov_voice = resolve_cascade_tts_spec(ctx.voice_name)
+        ov_llm = ctx.deepseek_model or CASCADE_LLM_MODEL
+        ov_model = f"cascade:{CASCADE_ASR_MODEL}+{ov_llm}+{ov_tts_model}"
+    else:
+        ov_model = REALTIME_MODEL
+        ov_voice = ctx.voice_name
+
     return web.json_response({
         "ok": True,
         "server_time": int(time.time()),
         "brain": {
             "agent_id": ctx.agent_id,
             "agent_name": ctx.agent_name,
-            "model": REALTIME_MODEL,
-            "voice": ctx.voice_name,
+            "mode": brain_mode,
+            "model": ov_model,
+            "voice": ov_voice,
             "has_dashscope_key": bool(ctx.dashscope_api_key),
             "has_deepseek_key": bool(ctx.deepseek_api_key),
             "deepseek_model": ctx.deepseek_model,
@@ -497,6 +508,11 @@ async def _handle_brain_get(request: web.Request) -> web.Response:
     if not auth:
         return _unauth()
     ctx = await asyncio.to_thread(hc_db.load_agent_context)
+    brain_mode = os.environ.get("BRAIN_MODE", "cascade").strip().lower()
+    if brain_mode not in ("cascade", "realtime"):
+        brain_mode = "cascade"
+    from cascade import resolve_cascade_tts_spec
+    _, resolved_tts_model, resolved_tts_voice = resolve_cascade_tts_spec(ctx.voice_name)
     return web.json_response({
         "ok": True,
         "config": {
@@ -504,7 +520,12 @@ async def _handle_brain_get(request: web.Request) -> web.Response:
             "agent_name": ctx.agent_name,
             "system_prompt": ctx.system_prompt,
             "summary_memory": ctx.summary_memory,
-            "voice_name": ctx.voice_name,
+            "voice_name": resolved_tts_voice if brain_mode == "cascade" else ctx.voice_name,
+            "brain_mode": brain_mode,
+            "cascade_asr_model": os.environ.get("CASCADE_ASR_MODEL", "fun-asr-realtime"),
+            "cascade_llm_model": ctx.deepseek_model or os.environ.get("CASCADE_LLM_MODEL", "qwen-flash"),
+            "cascade_tts_model": resolved_tts_model,
+            "cascade_tts_voice": resolved_tts_voice,
             "realtime_model": REALTIME_MODEL,
             "dashscope_api_key_masked": _mask_secret(ctx.dashscope_api_key),
             "deepseek_api_key_masked": _mask_secret(ctx.deepseek_api_key),
@@ -535,9 +556,19 @@ async def _handle_brain_put(request: web.Request) -> web.Response:
         deepseek_model=body.get("deepseek_model"),
         voice_name=body.get("voice_name"),
     )
+    # Hot-reload Cascade TTS voice + cached greetings when voice_name is updated from Console!
+    if body.get("voice_name"):
+        try:
+            import sys
+            srv_mod = sys.modules.get("__main__") or sys.modules.get("server")
+            sync_fn = getattr(srv_mod, "sync_active_cascade_voice", None) if srv_mod is not None else None
+            if callable(sync_fn):
+                asyncio.create_task(sync_fn(updated))
+        except Exception:
+            pass
     return web.json_response({
         "ok": True,
-        "message": "大脑配置已保存（下次对话自动生效）",
+        "message": "大脑配置已保存（音色与提示词立即生效）",
         "agent_name": updated.agent_name,
     })
 
@@ -566,7 +597,30 @@ async def _handle_memory_put(request: web.Request) -> web.Response:
     if "shared_notes" in mem_obj:
         data["shared_notes"] = str(mem_obj.get("shared_notes") or "")[:1000]
     if isinstance(mem_obj.get("members"), dict):
-        data["members"] = mem_obj["members"]
+        old_members = data.get("members") if isinstance(data.get("members"), dict) else {}
+        new_members: dict[str, Any] = {}
+        for mname, raw_m in mem_obj["members"].items():
+            key = str(mname or "").strip()[:24]
+            if not key or not isinstance(raw_m, dict):
+                continue
+            prev_m = old_members.get(key) if isinstance(old_members.get(key), dict) else {}
+            merged_m = dict(prev_m)
+            if "role" in raw_m:
+                merged_m["role"] = str(raw_m.get("role") or "adult").strip()[:20] or "adult"
+            for list_key in ("facts", "likes", "dislikes", "recent_events", "last_topics"):
+                if list_key in raw_m:
+                    val = raw_m.get(list_key)
+                    if isinstance(val, list):
+                        merged_m[list_key] = [str(x).strip()[:120] for x in val if str(x).strip()][:20]
+                    elif isinstance(val, str):
+                        merged_m[list_key] = [s.strip()[:120] for s in val.replace("，", ",").split(",") if s.strip()][:20]
+            if "last_seen" in raw_m and isinstance(raw_m.get("last_seen"), str):
+                merged_m["last_seen"] = raw_m["last_seen"][:32]
+            merged_m.setdefault("role", "adult")
+            for list_key in ("facts", "likes", "dislikes", "recent_events", "last_topics"):
+                merged_m.setdefault(list_key, [])
+            new_members[key] = merged_m
+        data["members"] = new_members
     family_memory.save()
     return web.json_response({"ok": True, "message": "家庭记忆已保存"})
 
@@ -720,6 +774,8 @@ async def _handle_voiceprint_patch(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "message": "缺少声纹 ID 或名称"}, status=400)
     ctx = await asyncio.to_thread(hc_db.load_agent_context)
     ok = await asyncio.to_thread(hc_db.update_voiceprint_meta, ctx.agent_id, sid, name, intro)
+    if ok:
+        await asyncio.to_thread(speaker_registry.reload_all_voiceprints)
     return web.json_response({"ok": ok, "message": "已更新声纹信息" if ok else "未找到该声纹"})
 
 
@@ -738,6 +794,7 @@ async def _handle_voiceprint_delete(request: web.Request) -> web.Response:
     except Exception as exc:
         log.warning("删除声纹微服务向量告警: %s", exc)
     await asyncio.to_thread(hc_db.delete_voiceprint_record, ctx.agent_id, sid)
+    await asyncio.to_thread(speaker_registry.reload_all_voiceprints)
     return web.json_response({"ok": True, "message": "已删除声纹"})
 
 
@@ -1017,10 +1074,10 @@ async def _handle_spa_index(request: web.Request) -> web.Response:
 
 
 async def _handle_spa_asset(request: web.Request) -> web.Response:
-    cdir = _resolve_console_dir().resolve()
+    assets_dir = (_resolve_console_dir() / "assets").resolve()
     rel = request.match_info.get("path", "").lstrip("/")
-    target = (cdir / "assets" / rel).resolve()
-    if not str(target).startswith(str(cdir)) or not target.is_file():
+    target = (assets_dir / rel).resolve()
+    if not target.is_relative_to(assets_dir) or not target.is_file():
         return web.Response(text="not found", status=404)
     ext = target.suffix.lower()
     ctype = {

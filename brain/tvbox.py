@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -74,6 +75,25 @@ class TvBoxSession:
         self.pending.clear()
 
 
+_VOD_FILLER_RE = re.compile(r"(相关的?|有关的?|的动画片|动画片|卡通片|动画|动漫|电视剧|连续剧|(?<!大)电影|视频|节目|全集|系列)")
+_PREFIX_SEASON_RE = re.compile(r"^(第\s*[一二三四五六七八九十百\d]+\s*[季部])\s*的?\s*(.+)$")
+
+
+def clean_vod_query(raw_query: str) -> str:
+    """Normalize conversational TV search queries before dispatching to TV box / VOD hub."""
+    q = re.sub(r"\s+", " ", (raw_query or "").strip())
+    if not q:
+        return ""
+    # Reorder inverted season phrasing: "第五季的汪汪队" -> "汪汪队第五季"
+    m = _PREFIX_SEASON_RE.match(q)
+    if m and len(m.group(2).strip(" 的")) >= 2:
+        q = f"{m.group(2).strip(' 的')}{m.group(1).replace(' ', '')}"
+    # Collapse space before season tag: "汪汪队立大功 第五季" -> "汪汪队立大功第五季"
+    q = re.sub(r"\s+(第\s*[一二三四五六七八九十百\d]+\s*[季部])", lambda mm: mm.group(1).replace(" ", ""), q)
+    stripped = _VOD_FILLER_RE.sub("", q).strip(" 的之：:-")
+    return stripped if len(stripped) >= 2 else q
+
+
 class TvBoxHub:
     """Registry and async RPC dispatcher for HomeCortex TV boxes connected via WSS."""
 
@@ -124,24 +144,22 @@ class TvBoxHub:
         return max(self._sessions.values(), key=lambda s: s.last_seen)
 
     async def check_online(self, device_name: str = "") -> tuple[bool, Optional[TvBoxSession]]:
-        """Actively verify the TV box WebSocket is alive (pings if quiet > 12s)."""
+        """Actively verify the TV box WebSocket is alive (pings only if quiet > 28s, above 20s heartbeat)."""
         session = self.get_session(device_name)
         if session is None:
             return (False, None)
-        if (time.time() - session.last_seen) > 12.0:
+        if (time.time() - session.last_seen) > 28.0:
             try:
-                pong_waiter = await session.ws.ping()
-                await asyncio.wait_for(pong_waiter, timeout=2.0)
+                async with session.send_lock:
+                    pong_waiter = await session.ws.ping()
+                await asyncio.wait_for(pong_waiter, timeout=5.0)
                 session.last_seen = time.time()
             except Exception as e:
                 log.warning("TVBox ping failed (%s): %s — marking offline", session.device_id, e)
                 if self._sessions.get(session.device_id) is session:
                     self._sessions.pop(session.device_id, None)
                 session.fail_all_pending("电视盒子已离线")
-                try:
-                    await session.ws.close()
-                except Exception:
-                    pass
+                asyncio.create_task(session.ws.close())
                 return (False, None)
         return (True, session)
 
@@ -182,14 +200,11 @@ class TvBoxHub:
         )
 
         old = self._sessions.get(device_id)
+        # Register the new live session FIRST so dead old.ws.close() never stalls reconnects for 10s!
+        self._sessions[device_id] = session
         if old is not None and old is not session:
             old.fail_all_pending("电视盒子重新连接，旧连接已关闭")
-            try:
-                await old.ws.close()
-            except Exception:
-                pass
-
-        self._sessions[device_id] = session
+            asyncio.create_task(old.ws.close())
         log.info("TVBox connected: %s (%s) remote=%s", session.name, device_id, ws.remote_address)
 
         try:
@@ -216,8 +231,12 @@ class TvBoxHub:
                     if new_id and new_id != session.device_id:
                         if self._sessions.get(session.device_id) is session:
                             self._sessions.pop(session.device_id, None)
+                        prev = self._sessions.get(new_id)
                         session.device_id = new_id
                         self._sessions[new_id] = session
+                        if prev is not None and prev is not session:
+                            prev.fail_all_pending("电视盒子重新连接，旧连接已关闭")
+                            asyncio.create_task(prev.ws.close())
                     if data.get("name"):
                         session.name = str(data["name"]).strip()
                     if data.get("model"):
@@ -265,16 +284,23 @@ class TvBoxHub:
         device_name: str = "",
         speaker: str = "",
     ) -> dict[str, Any]:
+        send_params = dict(params or {})
+        if cmd == "play_vod" and send_params.get("query"):
+            orig_q = str(send_params["query"])
+            cleaned_q = clean_vod_query(orig_q)
+            if cleaned_q and cleaned_q != orig_q:
+                log.info("Normalized play_vod query: %r -> %r", orig_q, cleaned_q)
+                send_params["query"] = cleaned_q
         online, session = await self.check_online(device_name)
         if online and session is not None:
-            return await session.call_rpc(cmd, params, speaker=speaker)
+            return await session.call_rpc(cmd, send_params, speaker=speaker)
 
         if TVBOX_LOCAL_URL:
             try:
                 async with httpx2.AsyncClient(timeout=httpx2.Timeout(TVBOX_RPC_TIMEOUT)) as client:
                     resp = await client.post(
                         f"{TVBOX_LOCAL_URL}/api/rpc",
-                        json={"cmd": cmd, "params": params, "speaker": speaker},
+                        json={"cmd": cmd, "params": send_params, "speaker": speaker},
                     )
                     if resp.status_code == 200:
                         return resp.json()

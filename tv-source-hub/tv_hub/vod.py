@@ -30,9 +30,30 @@ log = logging.getLogger("tv_hub.vod")
 
 _TITLE_CLEAN_RE = re.compile(r"[\s《》〈〉「」【】\[\]()（）:：·\-—_!,，.。?？'\"`]+")
 _SEASON_EP_RE = re.compile(r"(第\s*\d+\s*[集期话]|全\d+集|更新至\d+集?)")
+_SEASON_TAG_RE = re.compile(r"第\s*([一二三四五六七八九十百\d]+)\s*[季部]")
+_VOD_FILLER_RE = re.compile(r"(相关的?|有关的?|的动画片|动画片|卡通片|动画|动漫|电视剧|连续剧|电影|视频|节目|全集|系列)")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _STD_CAT_NAME: dict[int, str] = {int(c["type_id"]): str(c["type_name"]) for c in STANDARD_CATEGORIES}
 _STD_CAT_PID: dict[int, int] = {int(c["type_id"]): int(c.get("type_pid", 0)) for c in STANDARD_CATEGORIES}
+
+_CN_TO_INT = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_INT_TO_CN = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九", 10: "十"}
+
+
+def _parse_season_num(token: str) -> int:
+    t = (token or "").strip()
+    if t.isdigit():
+        return int(t)
+    if t in _CN_TO_INT:
+        return _CN_TO_INT[t]
+    if t.startswith("十") and len(t) == 2 and t[1] in _CN_TO_INT:
+        return 10 + _CN_TO_INT[t[1]]
+    return 0
+
+
+def extract_season_number(text: str) -> int:
+    m = _SEASON_TAG_RE.search(text or "")
+    return _parse_season_num(m.group(1)) if m else 0
 
 
 def map_to_standard_category(raw_type_name: str, title: str = "") -> int:
@@ -75,23 +96,32 @@ def normalize_title_key(title: str) -> str:
 
 
 def build_search_queries(raw_query: str) -> list[str]:
-    """智能搜索词清洗：保留原词的同时，剥离“新版/高清/全集/第X集”等口语噪声生成核心主词。"""
+    """智能搜索词清洗：保留原词的同时，剥离“相关动画片/第X季/第X集/新版/高清”等口语噪声生成核心主词。"""
     q = re.sub(r"\s+", " ", (raw_query or "").strip())
     if not q:
         return []
     candidates: list[str] = [q]
 
     cleaned = _SEASON_EP_RE.sub("", q).strip()
+    # 剥离倒装或后置的“第X季/部”（如“第五季的汪汪队” -> “汪汪队”），搜索核心剧名再用 score_title_relevance 精准提权该季
+    no_season = _SEASON_TAG_RE.sub("", cleaned).strip(" 的之：:-")
+    if len(no_season) >= 2:
+        cleaned = no_season
+    # 剥离口语化类型修饰词（如“工程车相关动画片” -> “工程车”）
+    no_filler = _VOD_FILLER_RE.sub("", cleaned).strip(" 的之：:-")
+    if len(no_filler) >= 2:
+        cleaned = no_filler
+
     changed = True
     while changed and cleaned:
         changed = False
         for pref in SEARCH_NOISE_PREFIXES:
             if cleaned.startswith(pref) and len(cleaned) - len(pref) >= 2:
-                cleaned = cleaned[len(pref) :].strip(" ：:-")
+                cleaned = cleaned[len(pref) :].strip(" 的之：:-")
                 changed = True
         for suf in SEARCH_NOISE_SUFFIXES:
             if cleaned.endswith(suf) and len(cleaned) - len(suf) >= 2:
-                cleaned = cleaned[: -len(suf)].strip(" ：:-")
+                cleaned = cleaned[: -len(suf)].strip(" 的之：:-")
                 changed = True
 
     if cleaned and cleaned != q and len(cleaned) >= 2:
@@ -153,6 +183,16 @@ def score_title_relevance(raw_query: str, core_query: str, title: str, *, year: 
         if q_chars:
             overlap = len(q_chars.intersection(set(norm_t))) / len(q_chars)
             score += overlap * 25.0 - 20.0
+
+    # 季数精准匹配（如“第五季的汪汪队” -> 命中《汪汪队立大功第五季》强提权，非第五季适度降权）
+    want_season = extract_season_number(raw_query)
+    if want_season > 0:
+        title_season = extract_season_number(title)
+        cn_s = _INT_TO_CN.get(want_season, str(want_season))
+        if title_season == want_season or f"第{want_season}季" in title or f"第{cn_s}季" in title:
+            score += 65.0
+        elif title_season > 0 and title_season != want_season:
+            score -= 30.0
 
     # 如果用户明确带了“新版”，给较新年份加分；带“老版/经典版”，给较早年份加分
     y_int = 0
@@ -663,12 +703,49 @@ class VodAggregator:
 
         # 2. 跨源聚合搜索（支持直接 ac=detail&wd=... 和 ac=list&wd=...）
         if wd.strip():
-            queries = build_search_queries(wd)
-            core_q = queries[-1] if queries else wd.strip()
-            cache_key = f"wd:{wd.strip().lower()}:{page}:{pub}"
+            raw_wd = wd.strip()
+            queries = build_search_queries(raw_wd)
+            core_q = queries[-1] if queries else raw_wd
+            want_season = extract_season_number(raw_wd)
+            cache_key = f"wd:{core_q.lower()}:s{want_season}:{page}:{pub}"
             cached = self._get_cached(cache_key)
             if cached is not None:
                 return cached
+
+            # L1.5 本地持久化片库毫秒级命中（避免等待慢速上游触发电视盒子 3.2s 语音超时！）
+            local_hits = self.store.search_vod_catalog(core_q, limit=40)
+            if local_hits:
+                scored_local: list[tuple[float, dict[str, Any]]] = []
+                for it in local_hits:
+                    ep_cnt = str(it.get("vod_play_url") or "").count("#") + 1
+                    rel = score_title_relevance(
+                        raw_wd,
+                        core_q,
+                        str(it.get("vod_name") or ""),
+                        year=str(it.get("vod_year") or ""),
+                        episodes_count=ep_cnt,
+                    )
+                    lines_n = len(str(it.get("vod_play_from") or "").split("$$$")) if it.get("vod_play_from") else 1
+                    scored_local.append((rel + min(12.0, lines_n * 3.0), it))
+                scored_local.sort(key=lambda x: (-x[0], str(x[1].get("vod_name") or "")))
+                best_local_score = scored_local[0][0]
+                # 强命中阈值：普通片 >= 80 分，指定季数必须命中对应季（>= 120 分）才直接秒返
+                strong_th = 120.0 if want_season > 0 else 80.0
+                if best_local_score >= strong_th:
+                    good_local = [it for sc, it in scored_local if sc >= max(20.0, best_local_score - 65.0)][:25]
+                    wrapped_local = [self._rewrap_cached_item(it, pub) for it in good_local]
+                    resp = {
+                        "code": 1,
+                        "msg": "数据列表",
+                        "page": page,
+                        "pagecount": 1,
+                        "limit": "20",
+                        "total": len(wrapped_local),
+                        "list": wrapped_local,
+                        "class": STANDARD_CATEGORIES,
+                    }
+                    self._set_cached(cache_key, resp, ttl_sec=300.0)
+                    return resp
 
             sources = self._active_sources(self.cfg.vod_search_top_n)
             if not sources:
@@ -683,38 +760,73 @@ class VodAggregator:
                     "class": STANDARD_CATEGORIES,
                 }
 
-            tasks = []
+            # 硬上限 2.3s 早返竞速（永远快于电视盒子 3.2s 语音超时，彻底消灭“第一次搜不到、第二次秒出”）
+            per_req_timeout = min(float(self.cfg.vod_search_timeout_sec), 2.2)
+            coros = []
             for src in sources:
-                tasks.append(
+                coros.append(
                     self._query_single_source(
                         session,
                         src,
                         {"ac": "detail", "wd": core_q, "pg": page},
-                        timeout_sec=self.cfg.vod_search_timeout_sec,
+                        timeout_sec=per_req_timeout,
                     )
                 )
             if len(queries) > 1 and queries[0] != core_q:
-                for src in sources[:3]:
-                    tasks.append(
+                for src in sources[:2]:
+                    coros.append(
                         self._query_single_source(
                             session,
                             src,
                             {"ac": "detail", "wd": queries[0], "pg": page},
-                            timeout_sec=self.cfg.vod_search_timeout_sec,
+                            timeout_sec=per_req_timeout,
                         )
                     )
 
-            raw_results = await asyncio.gather(*tasks, return_exceptions=False)
+            pending_tasks = {asyncio.create_task(c) for c in coros}
+            raw_results: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+            hard_deadline = time.monotonic() + 2.3
+            grace_deadline: Optional[float] = None
+            try:
+                while pending_tasks:
+                    now_t = time.monotonic()
+                    limit_t = min(hard_deadline, grace_deadline) if grace_deadline is not None else hard_deadline
+                    wait_sec = limit_t - now_t
+                    if wait_sec <= 0:
+                        break
+                    done, pending_tasks = await asyncio.wait(
+                        pending_tasks,
+                        timeout=wait_sec,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        break
+                    for t_done in done:
+                        try:
+                            res_pair = t_done.result()
+                            raw_results.append(res_pair)
+                            if res_pair[1] and grace_deadline is None:
+                                # 已有源返回有效影片后，最多再等 0.45s 收集其它高速线路合并即刻返回
+                                grace_deadline = min(hard_deadline, time.monotonic() + 0.45)
+                        except Exception:
+                            pass
+            finally:
+                for t_rem in pending_tasks:
+                    t_rem.cancel()
+
             raw_items = self._merge_and_build_items(
                 raw_results,
                 public_base="",
-                raw_query=wd.strip(),
+                raw_query=raw_wd,
                 core_query=core_q,
                 wrap_proxy=False,
             )
             if raw_items:
                 self.store.put_vod_items(raw_items, ttl_sec=86400)
                 self.store.upsert_vod_catalog_items(raw_items, _STD_CAT_PID)
+            elif local_hits:
+                # 上游全部慢/超时时，回退本地片库结果兜底
+                raw_items = local_hits[:20]
 
             wrapped_items = [
                 self._rewrap_cached_item({k: v for k, v in it.items() if not k.startswith("_")}, pub)

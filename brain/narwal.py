@@ -449,14 +449,12 @@ def parse_base_status(payload: bytes) -> dict[str, Any]:
         out["battery"] = round(bat)
 
     station_contact = _pb_int(fields, 11, 0)
-    if station_contact:
-        out["station_contact"] = station_contact
-        out["docked"] = station_contact in (2, 3)
+    out["station_contact"] = station_contact
+    out["docked"] = station_contact in (2, 3)
 
     charging = _pb_int(fields, 47, 0)
-    if charging:
-        out["charging_status"] = charging
-        out["charging"] = charging in (1, 2)
+    out["charging_status"] = charging
+    out["charging"] = charging in (1, 2)
 
     f3_raw = _pb_msg(fields, 3)
     if f3_raw:
@@ -527,7 +525,7 @@ async def _mqtt_read_varint(reader: asyncio.StreamReader) -> int:
     raise NarwalMqttError("MQTT 协议包长度非法")
 
 
-def _mqtt_extract_publish(packet_body: bytes) -> tuple[str, bytes]:
+def _mqtt_extract_publish(packet_body: bytes, qos: int = 0) -> tuple[str, bytes]:
     if len(packet_body) < 3:
         return "", b""
     tlen = int.from_bytes(packet_body[:2], "big")
@@ -535,6 +533,10 @@ def _mqtt_extract_publish(packet_body: bytes) -> tuple[str, bytes]:
     if pos >= len(packet_body):
         return "", b""
     topic = packet_body[2:pos].decode("utf-8", errors="replace")
+    if qos > 0:
+        pos += 2  # MQTT 5 Packet Identifier for QoS 1/2
+        if pos >= len(packet_body):
+            return topic, b""
     prop_len = 0
     mult = 1
     for _ in range(4):
@@ -677,12 +679,18 @@ async def _mqtt_session_exchange(
             stage = f"{topic_suffix} response"
             deadline = time.monotonic() + timeout
             while True:
-                left = max(0.5, deadline - time.monotonic())
-                pt = (await asyncio.wait_for(reader.readexactly(1), timeout=left))[0] >> 4
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise asyncio.TimeoutError()
+                first_b = (await asyncio.wait_for(reader.readexactly(1), timeout=left))[0]
+                pt = first_b >> 4
+                qos = (first_b >> 1) & 0x03
                 rem = await asyncio.wait_for(_mqtt_read_varint(reader), timeout=left)
                 pkt_data = await asyncio.wait_for(reader.readexactly(rem), timeout=left)
+                if pt == 14 and pkt_data and pkt_data[0] in (0x86, 0x87):
+                    raise NarwalAuthError(f"云鲸 MQTT 鉴权失效（DISCONNECT 0x{pkt_data[0]:02x}）")
                 if pt == 3:
-                    t, p = _mqtt_extract_publish(pkt_data)
+                    t, p = _mqtt_extract_publish(pkt_data, qos=qos)
                     if capture_full and t == capture_full and captured_broadcast is None:
                         captured_broadcast = p
                     if t == resp_topic:
@@ -696,12 +704,18 @@ async def _mqtt_session_exchange(
                 stage = f"{capture_topic_suffix} broadcast"
                 deadline = time.monotonic() + timeout
                 while True:
-                    left = max(0.5, deadline - time.monotonic())
-                    pt = (await asyncio.wait_for(reader.readexactly(1), timeout=left))[0] >> 4
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise asyncio.TimeoutError()
+                    first_b = (await asyncio.wait_for(reader.readexactly(1), timeout=left))[0]
+                    pt = first_b >> 4
+                    qos = (first_b >> 1) & 0x03
                     rem = await asyncio.wait_for(_mqtt_read_varint(reader), timeout=left)
                     pkt_data = await asyncio.wait_for(reader.readexactly(rem), timeout=left)
+                    if pt == 14 and pkt_data and pkt_data[0] in (0x86, 0x87):
+                        raise NarwalAuthError(f"云鲸 MQTT 鉴权失效（DISCONNECT 0x{pkt_data[0]:02x}）")
                     if pt == 3:
-                        t, p = _mqtt_extract_publish(pkt_data)
+                        t, p = _mqtt_extract_publish(pkt_data, qos=qos)
                         if t == capture_full:
                             responses.append(p)
                             break

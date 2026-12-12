@@ -613,6 +613,33 @@ class HubStore:
             row = self._conn.execute("SELECT COUNT(*) FROM vod_catalog").fetchone()
             return int(row[0]) if row else 0
 
+    def search_vod_catalog(self, keyword: str, limit: int = 40) -> list[dict[str, Any]]:
+        """毫秒级本地 SQLite 片库检索（避免语音搜索冷启动等待慢速上游超时）。"""
+        kw = (keyword or "").strip().lower()
+        if len(kw) < 2:
+            return []
+        like_pat = f"%{kw}%"
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT payload_json
+                FROM vod_catalog
+                WHERE LOWER(vod_name) LIKE ? OR LOWER(merge_key) LIKE ?
+                ORDER BY lines_count DESC, updated_at DESC, rank_score DESC
+                LIMIT ?
+                """,
+                (like_pat, like_pat, max(1, min(80, int(limit)))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                item = json.loads(r["payload_json"])
+                if isinstance(item, dict) and item.get("vod_play_url"):
+                    out.append(item)
+            except Exception:
+                continue
+        return out
+
     # -------------------- VOD Item Cache --------------------
 
     def put_vod_items(self, items: list[dict[str, Any]], ttl_sec: int = 86400) -> None:

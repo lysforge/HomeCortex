@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import com.homecortex.tv.HomeCortexApp
 import com.homecortex.tv.model.Episode
 import com.homecortex.tv.model.LiveChannel
@@ -51,18 +52,40 @@ object PlayerBus {
     @Volatile
     var activePlayer: ActivePlayerControl? = null
 
+    @Suppress("DEPRECATION")
+    fun wakeScreenNow(context: Context) {
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "HomeCortexTV::ScreenWake"
+            )
+            wl.acquire(5000L)
+        } catch (_: Exception) {
+        }
+    }
+
     fun launchPlayback(context: Context, req: PlayRequest) {
         pendingRequest = req
         lastSession = req
         if (req.voiceBanner.isNotBlank()) {
             HomeCortexApp.instance.lastVoiceBanner = req.voiceBanner
         }
-        // Wake TV box screen if asleep before launching playback
-        try {
-            Runtime.getRuntime().exec(arrayOf("su", "0", "input", "keyevent", "224"))
-        } catch (_: Exception) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wasAsleep = pm != null && !pm.isInteractive
+        if (wasAsleep) {
+            wakeScreenNow(context)
+            try {
+                val proc = Runtime.getRuntime().exec(arrayOf("su", "0", "input", "keyevent", "224"))
+                if (Looper.myLooper() != Looper.getMainLooper()) {
+                    proc.waitFor(700L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            } catch (_: Exception) {
+            }
         }
-        mainHandler.post {
+        val openAction = Runnable {
             val active = activePlayer
             if (active != null) {
                 active.loadRequest(req)
@@ -73,6 +96,11 @@ object PlayerBus {
                 }
                 context.startActivity(intent)
             }
+        }
+        if (wasAsleep) {
+            mainHandler.postDelayed(openAction, 350L)
+        } else {
+            mainHandler.post(openAction)
         }
     }
 

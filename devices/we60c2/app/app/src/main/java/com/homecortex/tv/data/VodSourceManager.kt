@@ -13,24 +13,30 @@ import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.File
+import java.io.IOException
 import java.io.StringReader
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 data class TvBoxImportResult(
     val liveUrls: List<String>,
@@ -116,13 +122,17 @@ class VodSourceManager(
      */
     suspend fun ensureProbed(force: Boolean = false): List<SourceHealth> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        if (!force && lastFullProbeAt > 0 && now - lastFullProbeAt < 10 * 60_000L && healthMap.isNotEmpty()) {
-            return@withContext getAliveSources()
+        val cachedAlive = getAliveSources()
+        val cacheTtlMs = if (cachedAlive.isNotEmpty()) 10 * 60_000L else 15_000L
+        if (!force && lastFullProbeAt > 0 && now - lastFullProbeAt < cacheTtlMs && healthMap.isNotEmpty()) {
+            return@withContext cachedAlive
         }
         probeMutex.withLock {
             val now2 = System.currentTimeMillis()
-            if (!force && lastFullProbeAt > 0 && now2 - lastFullProbeAt < 10 * 60_000L && healthMap.isNotEmpty()) {
-                return@withContext getAliveSources()
+            val cachedAlive2 = getAliveSources()
+            val cacheTtlMs2 = if (cachedAlive2.isNotEmpty()) 10 * 60_000L else 15_000L
+            if (!force && lastFullProbeAt > 0 && now2 - lastFullProbeAt < cacheTtlMs2 && healthMap.isNotEmpty()) {
+                return@withContext cachedAlive2
             }
             val rawSources = configStore.load().vodSources.filter { it.enabled && it.baseUrl.isNotBlank() }
             if (rawSources.isEmpty()) return@withContext emptyList()
@@ -210,7 +220,7 @@ class VodSourceManager(
         }
     }
 
-    private fun probeSingleSource(src: VodSource, cleanUrl: String): SourceHealth {
+    private suspend fun probeSingleSource(src: VodSource, cleanUrl: String): SourceHealth {
         val t0 = System.currentTimeMillis()
         return when (src.type) {
             "alist", "emby", "jellyfin", "webdav" -> {
@@ -383,7 +393,7 @@ class VodSourceManager(
         )
     }
 
-    private fun fetchPageCached(
+    private suspend fun fetchPageCached(
         health: SourceHealth,
         typeId: String,
         page: Int,
@@ -497,7 +507,10 @@ class VodSourceManager(
         withContext(Dispatchers.IO) {
             val q = query.trim()
             if (q.isEmpty()) return@withContext emptyList()
-            val alive = ensureProbed()
+            var alive = ensureProbed()
+            if (alive.isEmpty()) {
+                alive = ensureProbed(force = true)
+            }
             if (alive.isEmpty()) return@withContext emptyList()
 
             // Build primary + smart phrasing variants (e.g. "新版三国演义" -> also race "三国演义" / "新三国" immediately!)
@@ -529,7 +542,7 @@ class VodSourceManager(
         }
         val collected = mutableListOf<VodItem>()
         var received = 0
-        withTimeoutOrNull(3200L) {
+        withTimeoutOrNull(5200L) {
             while (received < totalTasks) {
                 val batch = ch.receive()
                 received++
@@ -548,11 +561,11 @@ class VodSourceManager(
         }
         jobs.forEach { it.cancel() }
         coroutineContext.cancelChildren()
-        val bestQ = queries.firstOrNull { cand -> collected.any { it.title.contains(cand, ignoreCase = true) } } ?: queries.first()
+        val bestQ = queries.firstOrNull { cand -> collected.any { isRelevantTitle(it.title, cand) } } ?: queries.first()
         rankResults(collected, bestQ, categoryHint)
     }
 
-    private fun searchSingleSource(h: SourceHealth, q: String): List<VodItem> {
+    private suspend fun searchSingleSource(h: SourceHealth, q: String): List<VodItem> {
         return try {
             when (h.source.type) {
                 "cms_json" -> fetchCmsJsonWithMeta(h.source, h.cleanUrl, keyword = q, typeId = "", page = 1, pageSize = 18).first
@@ -578,16 +591,39 @@ class VodSourceManager(
         return matched >= minOf(2, q.length) && matched * 2 >= q.length
     }
 
+    private fun normalizeTitleKey(s: String): String {
+        return s.lowercase().replace(Regex("[\\s·:：,，.。!！?？《》()（）\\[\\]【】\\-]"), "")
+    }
+
+    private fun extractSeasonNum(s: String): Int? {
+        val m = Regex("第\\s*([0-9一二三四五六七八九十两]+)\\s*[季部]").find(s) ?: return null
+        val raw = m.groupValues[1]
+        raw.toIntOrNull()?.let { return it }
+        return when (raw) {
+            "一" -> 1; "二", "两" -> 2; "三" -> 3; "四" -> 4; "五" -> 5
+            "六" -> 6; "七" -> 7; "八" -> 8; "九" -> 9; "十" -> 10
+            "十一" -> 11; "十二" -> 12
+            else -> null
+        }
+    }
+
     private fun rankResults(all: List<VodItem>, q: String, categoryHint: String): List<VodItem> {
-        val qLow = q.lowercase()
+        val qNorm = normalizeTitleKey(q)
+        val wantSeason = extractSeasonNum(q)
         val relevant = all.filter { it.allEpisodes().isNotEmpty() && isRelevantTitle(it.title, q) }
         return relevant.sortedByDescending { item ->
             var score = 0
             if (item.allEpisodes().isNotEmpty()) score += 50
-            val tLow = item.title.lowercase()
-            if (tLow == qLow) score += 100
-            else if (tLow.startsWith(qLow)) score += 60
-            else if (tLow.contains(qLow)) score += 30
+            val tNorm = normalizeTitleKey(item.title)
+            if (tNorm == qNorm) score += 100
+            else if (tNorm.startsWith(qNorm)) score += 60
+            else if (tNorm.contains(qNorm)) score += 30
+
+            if (wantSeason != null) {
+                val itemSeason = extractSeasonNum(item.title)
+                if (itemSeason == wantSeason) score += 80
+                else if (itemSeason != null && itemSeason != wantSeason) score -= 40
+            }
 
             val catLow = (item.category + " " + item.title + " " + item.remarks).lowercase()
             when (categoryHint) {
@@ -656,7 +692,7 @@ class VodSourceManager(
         TvBoxImportResult(liveUrls.toList(), vodSources)
     }
 
-    private fun fetchCmsJsonWithMeta(
+    private suspend fun fetchCmsJsonWithMeta(
         src: VodSource,
         cleanUrl: String,
         keyword: String,
@@ -732,7 +768,7 @@ class VodSourceManager(
         return cats
     }
 
-    private fun fetchCmsXml(
+    private suspend fun fetchCmsXml(
         src: VodSource,
         cleanUrl: String,
         keyword: String,
@@ -870,7 +906,7 @@ class VodSourceManager(
             u.contains("m3u8") || u.contains("/d/") || u.contains("/stream")
     }
 
-    private fun searchAlist(src: VodSource, keyword: String): List<VodItem> {
+    private suspend fun searchAlist(src: VodSource, keyword: String): List<VodItem> {
         val base = src.baseUrl.trimEnd('/')
         val jsonMedia = "application/json; charset=utf-8".toMediaType()
         val reqBody = if (keyword.isNotBlank()) {
@@ -892,7 +928,7 @@ class VodSourceManager(
         val endpoint = if (keyword.isNotBlank()) "$base/api/fs/search" else "$base/api/fs/list"
         val rb = Request.Builder().url(endpoint).post(reqBody.toRequestBody(jsonMedia))
         if (src.token.isNotBlank()) rb.header("Authorization", src.token)
-        val respText = http.newCall(rb.build()).execute().use { if (it.isSuccessful) it.body?.string() else null }
+        val respText = executeCallText(rb.build())
             ?: return emptyList()
         val data = JSONObject(respText).optJSONObject("data") ?: return emptyList()
         val content = data.optJSONArray("content") ?: return emptyList()
@@ -928,7 +964,7 @@ class VodSourceManager(
         }
     }
 
-    private fun searchEmby(src: VodSource, keyword: String): List<VodItem> {
+    private suspend fun searchEmby(src: VodSource, keyword: String): List<VodItem> {
         val base = src.baseUrl.trimEnd('/')
         val enc = URLEncoder.encode(keyword, "UTF-8")
         val path = if (src.userId.isNotBlank()) "/Users/${src.userId}/Items" else "/Items"
@@ -972,7 +1008,7 @@ class VodSourceManager(
         }
     }
 
-    private fun listWebDav(src: VodSource, keyword: String): List<VodItem> {
+    private suspend fun listWebDav(src: VodSource, keyword: String): List<VodItem> {
         val base = src.baseUrl.trimEnd('/')
         val reqBuilder = Request.Builder()
             .url("$base/")
@@ -984,7 +1020,7 @@ class VodSourceManager(
             reqBuilder.header("Authorization", cred)
             headers["Authorization"] = cred
         }
-        val body = http.newCall(reqBuilder.build()).execute().use { if (it.isSuccessful) it.body?.string() else null }
+        val body = executeCallText(reqBuilder.build())
             ?: return emptyList()
         val hrefRegex = Regex("""<[^:>]*:?href[^>]*>([^<]+)</[^:>]*:?href>""", RegexOption.IGNORE_CASE)
         val out = mutableListOf<VodItem>()
@@ -1016,20 +1052,60 @@ class VodSourceManager(
         return out
     }
 
-    private fun fetchText(url: String): String? {
+    private suspend fun executeCallText(req: Request): String? {
         return try {
-            val req = Request.Builder()
+            suspendCancellableCoroutine { cont ->
+                val call = http.newCall(req)
+                cont.invokeOnCancellation {
+                    try {
+                        call.cancel()
+                    } catch (_: Exception) {
+                    }
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (!cont.isActive) return
+                        if (!call.isCanceled()) {
+                            Log.w("VodSourceManager", "HTTP failed (${req.url}): ${e.message}")
+                        }
+                        cont.resume(null)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val text = try {
+                            response.use { resp ->
+                                if (!resp.isSuccessful) null else resp.body?.string()
+                            }
+                        } catch (e: Exception) {
+                            if (!call.isCanceled()) {
+                                Log.w("VodSourceManager", "HTTP read failed (${req.url}): ${e.message}")
+                            }
+                            null
+                        }
+                        if (cont.isActive) {
+                            cont.resume(text)
+                        }
+                    }
+                })
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.w("VodSourceManager", "HTTP error (${req.url}): ${e.message}")
+            null
+        }
+    }
+
+    private suspend fun fetchText(url: String): String? {
+        val req = try {
+            Request.Builder()
                 .url(url)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 7.1.2; TV) AppleWebKit/537.36")
                 .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                resp.body?.string()
-            }
         } catch (e: Exception) {
-            Log.w("VodSourceManager", "HTTP failed ($url): ${e.message}")
-            null
+            Log.w("VodSourceManager", "Bad URL ($url): ${e.message}")
+            return null
         }
+        return executeCallText(req)
     }
 
     private fun stripJsonComments(raw: String): String {

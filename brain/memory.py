@@ -53,7 +53,17 @@ class FamilyMemoryStore:
                 self._mtime = mt
                 return self._data
             except Exception as e:
-                log.warning("Failed reading %s, reseeding: %s", MEMORY_FILE, e)
+                log.warning("Failed reading %s (keeping backup, NOT wiping!): %s", MEMORY_FILE, e)
+                if self._loaded and self._data:
+                    return self._data
+                try:
+                    bak = MEMORY_FILE.with_name(f"{MEMORY_FILE.name}.corrupt.{int(time.time())}")
+                    bak.write_bytes(MEMORY_FILE.read_bytes())
+                except Exception:
+                    pass
+                self._data = _default_seed(existing_summary)
+                self._loaded = True
+                return self._data
         self._data = _default_seed(existing_summary)
         self._loaded = True
         self.save()
@@ -62,7 +72,7 @@ class FamilyMemoryStore:
     def save(self) -> None:
         try:
             MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = MEMORY_FILE.with_suffix(".tmp")
+            tmp = MEMORY_FILE.with_name(f".{MEMORY_FILE.name}.{os.getpid()}.{time.time_ns()}.tmp")
             tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(MEMORY_FILE)
             self._mtime = MEMORY_FILE.stat().st_mtime
@@ -168,14 +178,15 @@ class FamilyMemoryStore:
         if need_address_name:
             lines.append(
                 f"- [必须执行的打招呼规则] 本次已通过 3D-Speaker 声纹确认当前说话人是「{name}」（首次认出或刚换人说话）。"
-                f"你这一次回复的开头第一句话必须先亲切自然地叫一声「{name}」主动打招呼"
+                f"无论刚才唤醒时是否问过你是谁，现在身份已经明确确认是「{name}」，绝对禁止再反问「你是谁 / 你是家里哪位」！\n"
+                f"  你这一次回复的开头第一句话必须先亲切自然地叫一声「{name}」主动打招呼"
                 f"（例如「{name}，在呢！……」「{name}好呀！……」「{name}，怎么啦？……」），然后再回应对方刚才说的话！"
                 f"严禁只回光秃秃的「我在呢」不叫名字！"
                 + ("用温柔耐心活泼的哄娃语气回应。" if is_kid else "用干脆温暖像老朋友的语气回应。")
             )
         else:
             lines.append(
-                f"- [连续对话规则] 现在仍是「{name}」在连续对话，直接自然接话即可，不要每句话机械重复喊名字。"
+                f"- [连续对话规则] 现在仍是「{name}」在连续对话（身份已确认，绝对不要问对方是谁），直接自然接话即可，不要每句话机械重复喊名字。"
             )
         if is_bedtime:
             lines.append("- [睡前轻柔模式] 现在已经过了 21:00，和小朋友说话请放轻放慢节奏，优先引导柔和的睡前故事，不要推荐太兴奋的歌。")
@@ -256,25 +267,23 @@ class FamilyMemoryStore:
         if weather_hint:
             hints.append(f"今日上海天气提醒：{weather_hint}")
 
-        has_personal_prefs = bool(m.get("recent_songs") or m.get("likes") or learning.get("review_next"))
         if is_kid and (hour >= BEDTIME_HOUR or hour < 6):
-            bedtime_rule = "现在是睡前轻柔时段，语气温柔放慢，建议听个轻松的睡前故事，不要推荐太嗨的赛车歌。"
-        elif has_personal_prefs:
+            bedtime_rule = "现在是睡前轻柔时段，语气温柔放慢，简短问候即可，严禁主动推荐歌曲。"
+        elif weather_hint:
             bedtime_rule = (
-                f"仅结合上面「{name}」本人的参考档案，挑 1 个最自然贴心的提议（比如听对方爱听的歌/故事），"
-                f"像家人一样轻松自然，绝不要把其他家庭成员的喜好安到「{name}」头上！"
+                f"简短自然地问候「{name}」并顺口提醒一句今日天气（{weather_hint}），"
+                f"严禁主动推荐歌曲或追问想听什么歌，严禁把其他家庭成员喜欢的歌安到「{name}」头上！"
             )
         else:
             bedtime_rule = (
-                f"「{name}」目前还没有记录个人偏好，请结合当前时段（{period}）温暖自然地问候一句并询问有什么可以帮忙，"
-                f"严禁把其他家庭成员喜欢的歌或动画安到「{name}」头上！"
+                f"简短温暖地问候「{name}」一句「我在呢」或询问有什么可以帮忙，"
+                f"严禁主动推荐歌曲或追问想听什么歌，严禁把其他家庭成员喜欢的歌或动画安到「{name}」头上！"
             )
 
         return (
             f"「{name}」刚刚喊了你一声「小爱同学」（{gap_desc}，现在是{period}）。"
-            f"「{name}」本人参考档案：{'；'.join(hints) if hints else '暂无个人历史偏好'}。"
-            f"请你立刻开口主动跟「{name}」打个暖心招呼：开头必须先叫一声「{name}」，"
-            f"{bedtime_rule} 总长度控制在 1~2 句短话（20~40字以内），自然生动，说完等对方回应。"
+            f"请你立刻开口跟「{name}」简短打个招呼：开头先叫一声「{name}」，"
+            f"{bedtime_rule} 总长度严格控制在 1 句短话（12~22字以内），说完立刻等对方说话。"
         )
 
     async def update_after_session(
@@ -306,14 +315,16 @@ class FamilyMemoryStore:
         if len(transcript) < 20:
             return
 
-        # Skip memory LLM call when session only contained short device commands or ambient noise
+        # Skip memory LLM call when session only contained short device commands or exact filler noise
         user_utts = [t.strip() for role, _, t in speaker_turns if role == "user" and t.strip()]
+        exact_fillers = {"又", "好", "好的", "好嘞", "行", "嗯", "哎", "现在呢", "哦", "对", "是的"}
+        device_kws = (
+            "扫地", "拖地", "云鲸", "小鲸", "小云", "基站", "洗拖布", "烘干", "回去", "回家",
+            "电视", "音量", "暂停", "继续", "快进", "快退", "换台", "关机", "停止", "睡一觉", "拜拜", "再见",
+        )
         if not played_songs and user_utts and all(
-            len(u) <= 18 and any(k in u for k in (
-                "扫地", "拖地", "云鲸", "小鲸", "小云", "基站", "洗拖布", "烘干", "回去", "回家",
-                "电视", "音量", "暂停", "继续", "快进", "快退", "换台", "关机", "停止", "睡一觉", "拜拜", "再见",
-                "又", "好", "好的", "行", "嗯", "现在呢", "哎",
-            ))
+            (u.strip("，。！？、,.!? ") in exact_fillers)
+            or (len(u) <= 18 and any(k in u for k in device_kws))
             for u in user_utts
         ):
             log.info("Skipping memory update for transient device-control/noise session (%d user turns)", len(user_utts))
@@ -360,34 +371,56 @@ class FamilyMemoryStore:
                 )
                 if resp.status_code != 200:
                     log.warning("Structured memory LLM HTTP %d: %s", resp.status_code, resp.text[:200])
-                    return
-                raw_json = resp.json()["choices"][0]["message"]["content"].strip()
-                parsed = json.loads(raw_json)
+                else:
+                    raw_json = resp.json()["choices"][0]["message"]["content"].strip()
+                    if raw_json.startswith("```"):
+                        raw_json = raw_json.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+                    parsed = json.loads(raw_json)
+                    # Reload latest disk state after 25s await so concurrent Console edits aren't clobbered!
+                    data = self.load(ctx.summary_memory)
+                    if isinstance(parsed.get("shared_notes"), str) and parsed["shared_notes"].strip():
+                        notes = parsed["shared_notes"].strip()
+                        if len(notes) > 420:
+                            cut = notes[:420].rfind("。")
+                            notes = notes[: cut + 1] if cut >= 120 else notes[:420]
+                        data["shared_notes"] = notes
+                    new_members = parsed.get("members") or {}
+                    reserved_names = {"未识别家人", "小爱", "用户", "family", "unknown", "系统"}
+                    if isinstance(new_members, dict):
+                        for mname, mobj in new_members.items():
+                            clean_mn = str(mname or "").strip()
+                            if not isinstance(mobj, dict) or not clean_mn or clean_mn in reserved_names:
+                                continue
+                            cur_m = self.ensure_member(clean_mn)
+                            if mobj.get("role") in ("child", "adult"):
+                                cur_m["role"] = mobj["role"]
+                            for lk, cap in (("likes", 8), ("dislikes", 6), ("recent_topics", 4), ("recent_songs", 6)):
+                                val = mobj.get(lk)
+                                if isinstance(val, list):
+                                    cur_m[lk] = [str(x).strip() for x in val if isinstance(x, (str, int, float)) and str(x).strip()][:cap]
+                            lrn = mobj.get("learning")
+                            if isinstance(lrn, dict):
+                                cur_l = cur_m.get("learning") if isinstance(cur_m.get("learning"), dict) else {}
+                                if isinstance(lrn.get("learned_words"), list):
+                                    cur_l["learned_words"] = [str(x).strip() for x in lrn["learned_words"] if isinstance(x, str) and x.strip()][-20:]
+                                if isinstance(lrn.get("review_next"), list):
+                                    cur_l["review_next"] = [str(x).strip() for x in lrn["review_next"] if isinstance(x, str) and x.strip()][:4]
+                                if isinstance(lrn.get("notes"), str):
+                                    cur_l["notes"] = lrn["notes"].strip()[:200]
+                                cur_m["learning"] = cur_l
+                    self.save()
 
-            if isinstance(parsed.get("shared_notes"), str) and parsed["shared_notes"].strip():
-                notes = parsed["shared_notes"].strip()
-                if len(notes) > 420:
-                    cut = notes[:420].rfind("。")
-                    notes = notes[: cut + 1] if cut >= 120 else notes[:420]
-                data["shared_notes"] = notes
-            new_members = parsed.get("members") or {}
-            if isinstance(new_members, dict):
-                for mname, mobj in new_members.items():
-                    if not isinstance(mobj, dict) or not mname.strip():
-                        continue
-                    cur_m = self.ensure_member(mname.strip())
-                    for k in ("role", "likes", "dislikes", "learning", "recent_topics", "recent_songs"):
-                        if k in mobj and mobj[k] is not None:
-                            cur_m[k] = mobj[k]
-            self.save()
+                    summary_text = str(parsed.get("summary_text") or "").strip()
+                    if summary_text:
+                        await asyncio.to_thread(update_agent_summary, ctx.agent_id, summary_text)
+                    log.info("Structured family_memory updated (members=%d, summary=%d chars)", len(data.get("members") or {}), len(summary_text))
+        except Exception as e:
+            log.warning("Structured family_memory update failed: %s", e)
 
-            summary_text = str(parsed.get("summary_text") or "").strip()
-            if summary_text:
-                update_agent_summary(ctx.agent_id, summary_text)
-            log.info("Structured family_memory updated (members=%d, summary=%d chars)", len(data.get("members") or {}), len(summary_text))
-
-            # Consolidate durable atomic facts into L1 SQLite long-term memory vault
-            default_mem = next(iter(involved)) if len(involved) == 1 else "family"
+        # Decoupled: always consolidate durable atomic facts into L1 SQLite long-term memory vault!
+        try:
+            has_unknown = any(role == "user" and not spk for role, spk, _ in speaker_turns[-24:])
+            default_mem = next(iter(involved)) if (len(involved) == 1 and not has_unknown) else "family"
             await long_term_memory.consolidate_session(
                 deepseek_api_key=ctx.deepseek_api_key,
                 deepseek_base_url=ctx.deepseek_base_url,
@@ -397,7 +430,7 @@ class FamilyMemoryStore:
                 default_member=default_mem,
             )
         except Exception as e:
-            log.warning("update_after_session failed: %s", e)
+            log.warning("Long-term memory consolidation failed: %s", e)
 
 
 family_memory = FamilyMemoryStore()

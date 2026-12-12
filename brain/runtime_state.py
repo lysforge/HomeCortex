@@ -64,5 +64,18 @@ class SpeakerRegistry:
             })
         return out
 
+    def reload_all_voiceprints(self) -> int:
+        reloaded = 0
+        for it in list(self._items.values()):
+            sess = it.session_ref
+            fn = getattr(sess, "refresh_voiceprints", None)
+            if callable(fn):
+                try:
+                    fn()
+                    reloaded += 1
+                except Exception:
+                    pass
+        return reloaded
+
 
 speaker_registry = SpeakerRegistry()

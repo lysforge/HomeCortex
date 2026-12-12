@@ -1,5 +1,6 @@
 package com.homecortex.tv.ui
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -7,6 +8,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
@@ -169,9 +171,25 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
         }
     }
 
+    private var createdAtMs: Long = 0L
+    private var deferredWakeStop: Boolean = false
+    private val wakeStopFallback = Runnable {
+        if (deferredWakeStop && !isFinishing) {
+            deferredWakeStop = false
+            teardownPlayerAndSaveSession()
+            finish()
+        }
+    }
+
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        createdAtMs = System.currentTimeMillis()
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+        )
         val prefs = getSharedPreferences(PREFS_PLAYER, MODE_PRIVATE)
         resizeModeIndex = prefs.getInt(KEY_RESIZE_MODE, 0).coerceIn(0, 2)
         autoPlayNext = prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true)
@@ -187,6 +205,15 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
             return
         }
         handler.post(stateTicker)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (deferredWakeStop) {
+            deferredWakeStop = false
+            handler.removeCallbacks(wakeStopFallback)
+            exoPlayer?.playWhenReady = true
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -205,6 +232,15 @@ class PlayerActivity : AppCompatActivity(), ActivePlayerControl {
 
     override fun onStop() {
         super.onStop()
+        // If launched by voice while screen is mid-wakeup, allow 3.5s for display to wake instead of self-destructing
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val midWakeTransition = pm != null && !pm.isInteractive && (System.currentTimeMillis() - createdAtMs < 3000L)
+        if (midWakeTransition && !isFinishing) {
+            deferredWakeStop = true
+            handler.removeCallbacks(wakeStopFallback)
+            handler.postDelayed(wakeStopFallback, 3500L)
+            return
+        }
         // Immediately stop audio & free RK3229 HW decoder whenever user presses Home or leaves!
         teardownPlayerAndSaveSession()
         if (!isFinishing) {

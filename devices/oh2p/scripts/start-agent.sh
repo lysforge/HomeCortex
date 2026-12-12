@@ -44,6 +44,15 @@ fail() {
     return 1
 }
 
+ensure_ssh_key() {
+    if [ -f /data/etc/dropbear/authorized_keys ] && [ -f /etc/dropbear/authorized_keys ]; then
+        chmod 600 /data/etc/dropbear/authorized_keys 2>/dev/null || true
+        if ! path_is_mounted /etc/dropbear/authorized_keys; then
+            mount -o bind /data/etc/dropbear/authorized_keys /etc/dropbear/authorized_keys 2>/dev/null || true
+        fi
+    fi
+}
+
 ensure_ota_cron() {
     cat > "$CRON_FILE" << 'CRONEOF'
 */5 * * * * /usr/sbin/easy_logcut size
@@ -326,6 +335,7 @@ release_lock() {
 
 start_agent() {
     touch /data/mipns/no_wakeup_tone 2>/dev/null || true
+    ensure_ssh_key
     ensure_ota_cron
     stop_legacy_open_xiaoai
     acquire_lock || return 1

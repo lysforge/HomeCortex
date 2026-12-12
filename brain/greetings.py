@@ -23,8 +23,8 @@ GENERIC_GREETINGS = [
 ]
 
 UNKNOWN_SPEAKER_GREETINGS = [
-    "我在呢！请问你是家里哪位呀？",
-    "我在听呢！对了，你是家里哪位呀？",
+    "我在呢，你是哪位呀？",
+    "我在听，请问你是谁呀？",
 ]
 
 
@@ -37,8 +37,10 @@ def _member_phrases(speaker_name: str) -> list[str]:
 
 
 class GreetingCache:
-    def __init__(self, voice: str):
+    def __init__(self, voice: str, *, backend: str = "realtime", tts_model: str = "cosyvoice-v3-flash"):
         self.voice = voice
+        self.backend = backend
+        self.tts_model = tts_model
         self.clips: list[tuple[str, bytes]] = []
         self.unknown_clips: list[tuple[str, bytes]] = []
         self.member_clips: dict[str, list[tuple[str, bytes]]] = {}
@@ -62,7 +64,28 @@ class GreetingCache:
     async def _synthesize_batch(self, api_key: str, items: list[tuple[Path, str]]) -> list[tuple[Path, str, bytes]]:
         if not api_key or not items:
             return []
-        out: list[tuple[Path, str, bytes]] = []
+        if self.backend in ("cascade", "cosyvoice", "qwen_tts"):
+            from cascade import synthesize_cascade_tts_pcm24
+
+            out: list[tuple[Path, str, bytes]] = []
+            for path, text in items:
+                pcm = await synthesize_cascade_tts_pcm24(
+                    text, api_key, model=self.tts_model, voice=self.voice
+                )
+                if 8000 <= len(pcm) <= 192000:
+                    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                    tmp.write_bytes(pcm)
+                    tmp.replace(path)
+                    out.append((path, text, pcm))
+                    log.info(
+                        "Cached Cascade TTS greeting (%r voice=%s): %d bytes (%.2fs)",
+                        text, self.voice, len(pcm), len(pcm) / 48000.0,
+                    )
+                else:
+                    log.warning("Rejected Cascade TTS greeting synth for %r (bytes=%d)", text, len(pcm))
+            return out
+
+        out = []
         headers = {"Authorization": f"Bearer {api_key}"}
         try:
             async with websockets.connect(REALTIME_URL, additional_headers=headers, open_timeout=10) as ws:
@@ -105,9 +128,15 @@ class GreetingCache:
                             log.warning("Greeting synth error for %r: %s", text, ev)
                             break
                     spoken = "".join(transcript).strip()
+                    if len(pcm) % 2 == 1:
+                        del pcm[-1]
                     bad_tokens = ("横杠", "破折号", "波浪", "感叹号", "逗号", "好的", "没问题")
-                    if len(pcm) > 4000 and not any(b in spoken for b in bad_tokens):
-                        path.write_bytes(bytes(pcm))
+                    valid_len = 12000 <= len(pcm) <= 192000  # 0.25s .. 4.0s at 24kHz S16_LE
+                    spoken_ok = (not spoken) or (len(spoken) <= len(text) + 8 and not any(b in spoken for b in bad_tokens))
+                    if valid_len and spoken_ok:
+                        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                        tmp.write_bytes(bytes(pcm))
+                        tmp.replace(path)
                         out.append((path, text, bytes(pcm)))
                         log.info(
                             "Cached greeting (%r -> spoken=%r): %d bytes (%.2fs)",
@@ -118,6 +147,29 @@ class GreetingCache:
         except Exception as e:
             log.warning("Greeting batch synthesis failed: %s", e)
         return out
+
+    async def switch_voice(
+        self,
+        new_voice: str,
+        api_key: str,
+        *,
+        tts_model: Optional[str] = None,
+        member_names: Optional[list[str]] = None,
+    ) -> None:
+        """Hot-switch cached greeting voice (called when user updates voice in Web Console)."""
+        clean_v = (new_voice or "").strip()
+        if not clean_v:
+            return
+        if clean_v == self.voice and (tts_model is None or tts_model == self.tts_model) and self.clips:
+            return
+        self.voice = clean_v
+        if tts_model:
+            self.tts_model = tts_model
+        self.clips = []
+        self.unknown_clips = []
+        self.member_clips = {}
+        self._last_idx = {}
+        await self.ensure_ready(api_key, member_names=member_names)
 
     async def ensure_ready(self, api_key: str, member_names: Optional[list[str]] = None) -> None:
         GREETING_DIR.mkdir(parents=True, exist_ok=True)
